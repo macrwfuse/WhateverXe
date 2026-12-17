@@ -13,12 +13,11 @@
 #include <Headers/kern_util.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_iokit.hpp>
-#include <Headers/kern_version.hpp>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <mach/clock.h>
-#include <cstring>
+#include <string.h>
 
 // Device identifiers of the magnet keyboard / touchpad / touch panel combo.
 #define DRC_TOUCH_VID 0x12d1
@@ -295,9 +294,9 @@ static size_t drcBuildMouseCollection(uint8_t *out, size_t cap, uint8_t rid, siz
 		return 0;
 
 	size_t n = 0;
-	std::memcpy(out + n, kHead, sizeof(kHead));
+	memcpy(out + n, kHead, sizeof(kHead));
 	n += sizeof(kHead);
-	std::memcpy(out + n, kBody, sizeof(kBody));
+	memcpy(out + n, kBody, sizeof(kBody));
 	n += sizeof(kBody);
 	out[7] = rid; // the report id byte inside kBody
 	if (pad > 0) {
@@ -343,7 +342,7 @@ static bool drcRebuildTouchDescriptor(uint8_t *buf, size_t len, size_t &outLen) 
 	if (len + mouseLen > 2048)
 		return false;
 
-	std::memcpy(buf + len, mouse, mouseLen);
+	memcpy(buf + len, mouse, mouseLen);
 	outLen = len + mouseLen;
 	drcTouchMouseRID = rid;
 	drcTouchDiag[15] = info.reportBits;
