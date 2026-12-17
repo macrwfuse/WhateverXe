@@ -1,0 +1,66 @@
+name: DRC touch build only
+
+# Same build as drc-touch.yml without the CPU test suite. Used for quick
+# compile verification of the touch module.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build DRC touch kext
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+          path: MacKernelSDK
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: acidanthera/Lilu
+          ref: 1.7.2
+          path: build/dependencies/Lilu
+          persist-credentials: false
+      - name: Prepare Lilu development files
+        shell: bash
+        run: |
+          mkdir -p Lilu.kext/Contents/Resources
+          ln -s "$GITHUB_WORKSPACE/build/dependencies/Lilu/Lilu/Headers" Lilu.kext/Contents/Resources/Headers
+          ln -s "$GITHUB_WORKSPACE/build/dependencies/Lilu/Lilu/Library" Lilu.kext/Contents/Resources/Library
+      - name: Build RELEASE
+        run: python3 tools/build.py --release --output build/RELEASE
+      - name: Verify no unresolved C++ runtime symbols
+        shell: bash
+        run: |
+          unresolved=$(xcrun nm -u build/RELEASE/WhateverXe.kext/Contents/MacOS/WhateverXe)
+          echo "$unresolved"
+          if echo "$unresolved" | grep -q '___cxa_atexit'; then
+            echo "::error::unresolved ___cxa_atexit in the built kext"
+            exit 1
+          fi
+      - name: Verify the touch module is linked in
+        shell: bash
+        run: |
+          nm build/RELEASE/WhateverXe.kext/Contents/MacOS/WhateverXe | grep -q 'DRCTouch' \
+            || { echo "::error::DRC touch module is not present in the binary"; exit 1; }
+      - name: Package
+        shell: bash
+        run: |
+          python3 tools/package.py --build build/RELEASE --configuration RELEASE --tag ""
+          cd build/dist
+          shasum -a 256 *.zip > SHA256SUMS
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhateverXe-DRC-touch
+          path: build/dist/*
+          if-no-files-found: error
