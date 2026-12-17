@@ -42,10 +42,10 @@ jobs:
           mkdir -p Lilu.kext/Contents/Resources
           ln -s "$GITHUB_WORKSPACE/build/dependencies/Lilu/Lilu/Headers" Lilu.kext/Contents/Resources/Headers
           ln -s "$GITHUB_WORKSPACE/build/dependencies/Lilu/Lilu/Library" Lilu.kext/Contents/Resources/Library
-      - name: CPU tests
-        run: python3 tools/test.py
       - name: Build RELEASE
         run: python3 tools/build.py --release --output build/RELEASE
+      - name: CPU tests
+        run: python3 tools/test.py
       - name: Verify no unresolved C++ runtime symbols
         shell: bash
         run: |
