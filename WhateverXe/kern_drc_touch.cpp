@@ -358,7 +358,9 @@ static IOReturn drcWrapParseReportDesc(void *dev, IOMemoryDescriptor *report, ui
 	if (report && dev && drcIsTouchHIDService(dev)) {
 		const auto len = report->getLength();
 		if (len >= 16 && len <= 2048) {
-			uint8_t tmp[2048] {};
+			// The descriptor buffer is static storage, the kernel stack budget
+			// of this project does not allow a two kilobyte frame.
+			static uint8_t tmp[2048];
 			if (report->readBytes(0, tmp, len) == len) {
 				drcTouchDiag[3] = static_cast<uint32_t>(len);
 				size_t newLen = len;
