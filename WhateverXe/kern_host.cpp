@@ -7,6 +7,7 @@
 #include <Headers/kern_disasm.hpp>
 #include "kern_xelp_device.hpp"
 #include "kern_xe_data_access.hpp"
+#include "kern_drc_touch.hpp"
 #include "kern_backlight_profile.hpp"
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_iokit.hpp>
@@ -48,6 +49,7 @@ void XeHost::init() {
  lilu.onKextLoadForce(&surface);
  xe.init();
  XeDataAccess::init();
+ DRCTouch::init();
 }
 void XeHost::captureFirmware() {
  auto info=DeviceInfo::create();if(!info)return;
