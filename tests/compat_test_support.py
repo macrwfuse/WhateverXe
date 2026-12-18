@@ -27,6 +27,10 @@ def compile_fixture(directory, fixture):
                    '#include "kern_graphics_activation.hpp"\n'
                    'static unsigned hostStarts=0;\n'
                    'struct {void init(){++hostStarts;}} host;\n'
+                   # The plugin start body also arms the optional input
+                   # modules. They are not part of this fixture, so they are
+                   # stubbed out here.
+                   'struct DRCTouch { static void init(){} };\n'
                    'void activateFixturePlugin(){('+activation+')();}\n'+fixture)
     subprocess.run(['clang++', '-std=c++17', '-O1', '-g',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',

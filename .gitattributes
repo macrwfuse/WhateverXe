@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.inc text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.plist text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.sh text eol=lf

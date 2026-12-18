@@ -10,6 +10,7 @@
 
 #include "kern_host.hpp"
 #include "kern_graphics_activation.hpp"
+#include "kern_drc_touch.hpp"
 
 static XeHost host;
 
@@ -39,6 +40,7 @@ PluginConfiguration ADDPR(config) {
 	KernelVersion::Tahoe,
 	[]() {
 		host.init();
+		DRCTouch::init();
 		WEXGraphicsActivation::publish();
 	}
 };

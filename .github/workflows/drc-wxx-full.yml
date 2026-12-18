@@ -1,0 +1,110 @@
+name: DRC-WXX full build
+
+# Builds WhateverXe 0.8.6 with the complete DRC-WXX-Hackintosh patch set
+# applied and the magnet input suite support merged into a single touch
+# module. The upstream CI stays untouched.
+
+on:
+  push:
+    branches: [feature/drc-wxx-full]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drc-wxx-full-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build DRC-WXX kext
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 05094e5e88cec7caedbfb35e8449ed0db94bf95b
+          path: MacKernelSDK
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: acidanthera/Lilu
+          ref: 1.7.2
+          path: build/dependencies/Lilu
+          persist-credentials: false
+      - name: Prepare Lilu development files
+        shell: bash
+        run: |
+          mkdir -p Lilu.kext/Contents/Resources
+          ln -s "$GITHUB_WORKSPACE/build/dependencies/Lilu/Lilu/Headers" Lilu.kext/Contents/Resources/Headers
+          ln -s "$GITHUB_WORKSPACE/build/dependencies/Lilu/Lilu/Library" Lilu.kext/Contents/Resources/Library
+      - name: CPU tests
+        run: python3 tools/test.py
+      - name: Build DEBUG
+        run: python3 tools/build.py --output build/DEBUG
+      - name: Build RELEASE
+        run: python3 tools/build.py --release --output build/RELEASE
+      - name: Verify no unresolved C++ runtime symbols
+        shell: bash
+        run: |
+          # The upstream project requires a fully resolved kext binary. An
+          # unresolved ___cxa_atexit makes OpenCore refuse the injection with
+          # a RIP-relative overflow, so the build fails when it is present.
+          unresolved=$(xcrun nm -u build/RELEASE/WhateverXe.kext/Contents/MacOS/WhateverXe)
+          echo "$unresolved"
+          if echo "$unresolved" | grep -q '___cxa_atexit'; then
+            echo "::error::unresolved ___cxa_atexit in the built kext"
+            exit 1
+          fi
+          if echo "$unresolved" | grep -qE '___cxa_(pure_virtual|guard_acquire|guard_release|throw)'; then
+            echo "::error::unresolved C++ runtime symbol in the built kext"
+            exit 1
+          fi
+      - name: Verify the touch module is linked in
+        shell: bash
+        run: |
+          nm build/RELEASE/WhateverXe.kext/Contents/MacOS/WhateverXe | grep -q 'DRCTouch' \
+            || { echo "::error::DRC touch module is not present in the binary"; exit 1; }
+      - name: Verify the IOHIDFamily routes are owned once
+        shell: bash
+        run: |
+          # Lilu cannot route the same symbol twice. The touch module owns
+          # the four IOHIDFamily symbols, so no other module may route them.
+          for symbol in \
+              '__ZN11IOHIDDevice21parseReportDescriptorEP18IOMemoryDescriptorj' \
+              '__ZN11IOHIDDevice20handleReportWithTimeEyP18IOMemoryDescriptor15IOHIDReportTypej' \
+              '__ZN11IOHIDDevice25handleReportWithTimeAsyncEyP18IOMemoryDescriptor15IOHIDReportTypejjP15IOHIDCompletion' \
+              '__ZN14IOHIDInterface12handleReportEyP18IOMemoryDescriptor15IOHIDReportTypej'; do
+            count=$(grep -c "$symbol" WhateverXe/*.cpp WhateverXe/*.hpp | awk -F: '{s+=$2} END {print s}')
+            if [ "$count" -ne 1 ]; then
+              echo "::error::$symbol is routed $count times, it must be routed once"
+              exit 1
+            fi
+          done
+      - name: Package
+        shell: bash
+        run: |
+          python3 tools/package.py --build build/RELEASE --configuration RELEASE --tag ""
+          cd build/dist
+          shasum -a 256 *.zip > SHA256SUMS
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhateverXe-0.8.6-DRC-full
+          path: build/dist/*
+          if-no-files-found: error
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Test-results
+          path: |
+            build/tests/**/test.log
+            build/tests/**/results.json
+          if-no-files-found: ignore
+          retention-days: 14

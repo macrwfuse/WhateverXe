@@ -1,0 +1,1208 @@
+//
+//  kern_drc_touch.cpp
+//  WhateverXe
+//
+//  Huawei MateBook E 2022 (DRC-WXX) magnetically attached input suite.
+//
+//  The magnet keyboard, the five finger precision touchpad and the touch
+//  panel share one USB composite device (12d1:10b8). This module owns every
+//  IOHIDFamily hook the device needs.
+//
+//  See kern_drc_touch.hpp for the module overview.
+//
+//  Copyright © 2026 DRC-WXX Hackintosh project.
+//
+
+#include "kern_drc_touch.hpp"
+#include <Headers/kern_util.hpp>
+#include <Headers/kern_api.hpp>
+#include <Headers/kern_iokit.hpp>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSerialize.h>
+#include <libkern/c++/OSString.h>
+#include <mach/clock.h>
+#include <string.h>
+
+// Device identifiers of the magnet keyboard / touchpad / touch panel combo.
+#define DRC_TOUCH_VID 0x12d1
+#define DRC_TOUCH_PID 0x10b8
+
+// Report identifier of the raw touch panel report.
+#define DRC_TOUCH_RID_RAW 0x01
+
+// Report identifier of the raw precision touchpad report.
+#define DRC_TOUCH_RID_PAD 0x07
+
+// Report identifier of the fallback relative mouse report of the touchpad.
+#define DRC_TOUCH_RID_FALLBACK 0x0C
+
+// Logical maximums of the touch panel.
+#define DRC_TOUCH_MAX_X 25600
+#define DRC_TOUCH_MAX_Y 16000
+
+// Logical maximums of the precision touchpad.
+#define DRC_PAD_MAX_X 1480
+#define DRC_PAD_MAX_Y 800
+
+// Number of touchpad reports that are held back before the relative mouse
+// fallback takes over. VoodooInput attaches to the nub shortly after it is
+// published, a second mouse must not appear next to the trackpad.
+#define DRC_PAD_FALLBACK_AFTER 100
+
+// Diagnostic counters, published in the IORegistry root.
+// [0]=hidHooked [1]=parseCalls [2]=descriptorRebuilt [3]=descriptorLen
+// [4]=rebuiltLen [5]=mouseReportID [6]=touchReports [7]=touchConverted
+// [8]=lastTouchX [9]=lastTouchY [10]=lastTouchCount [11]=lastFlags
+// [12]=releaseEvents [13]=scrollEvents [14]=tapEvents [15]=panelReportBits
+static uint32_t drcTouchDiag[16] {};
+
+// Raw bytes of the most recent touch panel report, for offline inspection.
+static uint32_t drcTouchRaw[32] {};
+
+// Diagnostic counters of the precision touchpad bridge.
+// [0]=padReports [1]=voodooEvents [2]=nubPublished [3]=nubClient
+// [4]=fallbackReports [5]=lastPadLen [6]=lastPadButtons [7]=lastPadContacts
+static uint32_t drcPadDiag[8] {};
+
+// Raw bytes of the most recent precision touchpad report.
+static uint32_t drcPadRaw[32] {};
+
+static mach_vm_address_t drcOrgParseReportDesc = 0;
+static mach_vm_address_t drcOrgHandleRepTime = 0;
+static mach_vm_address_t drcOrgHandleRepAsync = 0;
+static mach_vm_address_t drcOrgIfaceHandleRep = 0;
+
+static bool drcTouchArmed = false;
+
+// The report id that carries the synthesised absolute mouse report.
+static uint8_t drcTouchMouseRID = 0;
+
+// Touch panel gesture state.
+static int drcTouchPrevCount = 0;
+static bool drcTouchWasMulti = false;
+static uint16_t drcTouchLastX = 0;
+static uint16_t drcTouchLastY = 0;
+static int drcTouchPrevCx = 0;
+static int drcTouchPrevCy = 0;
+static int drcTouchScrollAccX = 0;
+static int drcTouchScrollAccY = 0;
+
+static inline int8_t drcClampI8(int v) {
+	return static_cast<int8_t>(v < -127 ? -127 : (v > 127 ? 127 : v));
+}
+
+// Whether the object belongs to the magnet input suite.
+//
+// The HID service publishes the identifiers as VendorID and ProductID, the
+// USB interface publishes them as idVendor and idProduct. Both paths carry
+// reports, so both are matched.
+static bool drcIsTouchHIDService(void *obj) {
+	if (!obj)
+		return false;
+	auto svc = static_cast<IOService *>(obj);
+	auto vid = OSDynamicCast(OSNumber, svc->getProperty("VendorID"));
+	auto pid = OSDynamicCast(OSNumber, svc->getProperty("ProductID"));
+	if (vid && pid && vid->unsigned32BitValue() == DRC_TOUCH_VID &&
+	    pid->unsigned32BitValue() == DRC_TOUCH_PID)
+		return true;
+	auto uvid = OSDynamicCast(OSNumber, svc->getProperty("idVendor"));
+	auto upid = OSDynamicCast(OSNumber, svc->getProperty("idProduct"));
+	return uvid && upid && uvid->unsigned32BitValue() == DRC_TOUCH_VID &&
+		   upid->unsigned32BitValue() == DRC_TOUCH_PID;
+}
+
+#pragma mark - HID report descriptor handling
+
+// A single HID report descriptor item.
+//
+// Item prefix byte: bits 0-1 size, bits 2-3 type (0=Main, 1=Global,
+// 2=Local), bits 4-7 tag. Main items use the tags 8=Input, 9=Output,
+// 10=Collection, 11=Feature, 12=End Collection.
+struct DRCItem {
+	uint8_t type;
+	uint8_t tag;
+	uint32_t value;
+	size_t offset;
+	size_t length;
+};
+
+static size_t drcItemValueSize(uint8_t prefix) {
+	switch (prefix & 3) {
+		case 0: return 0;
+		case 1: return 1;
+		case 2: return 2;
+		default: return 4;
+	}
+}
+
+// Parse one descriptor item at off. Returns false when off is out of range.
+static bool drcParseItem(const uint8_t *buf, size_t len, size_t off, DRCItem &item) {
+	if (off >= len)
+		return false;
+	const uint8_t b = buf[off];
+	if (b == 0xFE) { // long item
+		if (off + 1 >= len)
+			return false;
+		const size_t dataSize = buf[off + 1];
+		item.type = 0xFF;
+		item.tag = 0;
+		item.value = 0;
+		item.offset = off;
+		item.length = off + 2 + dataSize <= len ? 2 + dataSize : (len - off);
+		return true;
+	}
+	const size_t size = drcItemValueSize(b);
+	if (off + 1 + size > len)
+		return false;
+	item.type = static_cast<uint8_t>((b >> 2) & 3);
+	item.tag = static_cast<uint8_t>(b >> 4);
+	item.value = 0;
+	for (size_t k = 0; k < size; ++k)
+		item.value |= static_cast<uint32_t>(buf[off + 1 + k]) << (8 * k);
+	item.offset = off;
+	item.length = 1 + size;
+	return true;
+}
+
+// Result of the descriptor survey.
+struct DRCPanelInfo {
+	uint32_t reportBits {0}; // input report size of the panel in bits
+	bool hasMaxX {false};
+	bool hasMaxY {false};
+	bool found {false};
+};
+
+// Survey a report descriptor and detect the touch panel.
+//
+// The panel is recognised by its logical ranges, 25600 x 16000, which are
+// unique to the digitizer. The descriptor size and the byte offsets differ
+// between firmware revisions, so nothing is matched by a fixed offset.
+//
+// The survey is keyed on the report id, not on the collection nesting. The
+// descriptor of the panel opens more collections than it closes, so a
+// nesting counter would lose the end of the digitizer.
+//
+// The report size is the sum of all input items of the report id, the
+// collection the digitizer lives in does not matter. The sum stops at the
+// next report id, so the following feature report is not counted.
+//
+// Only the input report size of the panel is collected, the descriptor
+// itself is left untouched.
+static DRCPanelInfo drcSurveyDescriptor(const uint8_t *buf, size_t len) {
+	DRCPanelInfo info;
+	size_t i = 0;
+	size_t pendingUsagePage = 0;
+	bool pendingUsagePageValid = false;
+	bool panelFound = false;
+	size_t reportSize = 0;
+	size_t reportCount = 0;
+	uint32_t panelBits = 0;
+
+	// The report id of the panel is the one that carries the digitizer
+	// ranges. It is found by the usage page of the collection.
+	bool panelRIDValid = false;
+
+	while (i < len) {
+		DRCItem item;
+		if (!drcParseItem(buf, len, i, item))
+			break;
+		if (item.type == 0xFF) { // long item
+			i += item.length;
+			continue;
+		}
+		if (item.type == 1) { // Global
+			switch (item.tag) {
+				case 0: // Usage Page
+					pendingUsagePage = item.value;
+					pendingUsagePageValid = true;
+					break;
+				case 7: // Report Size
+					reportSize = item.value;
+					break;
+				case 9: // Report Count
+					reportCount = item.value;
+					break;
+				case 8: // Report ID
+					if (panelRIDValid) {
+						// The panel report is closed, the following
+						// report belongs to another collection.
+						panelFound = false;
+					} else if (pendingUsagePageValid && pendingUsagePage == 0x0D) {
+						// The digitizer collection of the panel, it
+						// carries the raw touch report id.
+						panelRIDValid = true;
+						panelFound = true;
+						info.hasMaxX = false;
+						info.hasMaxY = false;
+						panelBits = 0;
+					}
+					break;
+				case 2: // Logical Maximum
+					if (panelFound) {
+						if (item.value == DRC_TOUCH_MAX_X)
+							info.hasMaxX = true;
+						else if (item.value == DRC_TOUCH_MAX_Y)
+							info.hasMaxY = true;
+					}
+					break;
+				default:
+					break;
+			}
+		} else if (item.type == 0 && item.tag == 8) { // Input
+			if (panelFound)
+				panelBits += static_cast<uint32_t>(reportSize * reportCount);
+		}
+		i += item.length;
+	}
+
+	info.reportBits = panelBits;
+	info.found = info.hasMaxX && info.hasMaxY;
+	return info;
+}
+
+// Sum the input bits of a descriptor, whatever collection they live in.
+//
+// Used to measure the appended mouse collection, which is described on its
+// own after the panel descriptor.
+static uint32_t drcInputBits(const uint8_t *buf, size_t len) {
+	size_t i = 0;
+	size_t reportSize = 0;
+	size_t reportCount = 0;
+	uint32_t bits = 0;
+
+	while (i < len) {
+		DRCItem item;
+		if (!drcParseItem(buf, len, i, item))
+			break;
+		if (item.type == 0xFF) { // long item
+			i += item.length;
+			continue;
+		}
+		if (item.type == 1) {
+			if (item.tag == 7)
+				reportSize = item.value;
+			else if (item.tag == 9)
+				reportCount = item.value;
+		} else if (item.type == 0 && item.tag == 8) {
+			bits += static_cast<uint32_t>(reportSize * reportCount);
+		}
+		i += item.length;
+	}
+	return bits;
+}
+
+// Collect every report id used by the descriptor.
+static void drcCollectReportIds(const uint8_t *buf, size_t len, size_t *ids, size_t &count, size_t cap) {
+	size_t i = 0;
+	count = 0;
+	while (i < len) {
+		DRCItem item;
+		if (!drcParseItem(buf, len, i, item))
+			break;
+		if (item.type == 0xFF) {
+			i += item.length;
+			continue;
+		}
+		if (item.type == 1 && item.tag == 8 && count < cap)
+			ids[count++] = item.value;
+		i += item.length;
+	}
+}
+
+// Pick a report id that the device does not use yet.
+static uint8_t drcPickMouseReportID(const uint8_t *buf, size_t len) {
+	size_t ids[64] {};
+	size_t count = 0;
+	drcCollectReportIds(buf, len, ids, count, sizeof(ids) / sizeof(ids[0]));
+	for (uint8_t cand = 0x0D; cand < 0x40; ++cand) {
+		bool used = false;
+		for (size_t k = 0; k < count; ++k)
+			if (ids[k] == cand)
+				used = true;
+		if (!used)
+			return cand;
+	}
+	return 0x0D;
+}
+
+// Build the absolute mouse collection.
+//
+// The report id is the one chosen by drcPickMouseReportID and the report
+// length matches the raw panel report, so a rewritten frame is accepted by
+// the system without any length mismatch. The payload layout is:
+//
+//   byte 0  report id
+//   byte 1  buttons (bit 0 = left)
+//   byte 2  X low, byte 3 X high
+//   byte 4  Y low, byte 5 Y high
+//   byte 6  wheel
+//   byte 7  AC pan
+//   bytes 8.. constant padding
+static size_t drcBuildMouseCollection(uint8_t *out, size_t cap, uint8_t rid, size_t payloadLen) {
+	static constexpr uint8_t kHead[] {
+		0x05, 0x01, // Usage Page (Generic Desktop)
+		0x09, 0x02, // Usage (Mouse)
+		0xA1, 0x01, // Collection (Application)
+	};
+	static constexpr uint8_t kBody[] {
+		0x85, 0x00, // Report ID, patched below
+		0x09, 0x01, 0xA1, 0x00, // Usage (Pointer), Collection (Physical)
+		0x05, 0x09, 0x19, 0x01, 0x29, 0x03, // Usage Page (Button), Min 1, Max 3
+		0x15, 0x00, 0x25, 0x01, // Logical Min 0, Logical Max 1
+		0x75, 0x01, 0x95, 0x03, 0x81, 0x02, // 3 bit buttons
+		0x95, 0x05, 0x81, 0x01, // 5 bit padding
+		0x05, 0x01, // Usage Page (Generic Desktop)
+		0x15, 0x00, 0x26, 0x00, 0x64, // Logical Min 0, Logical Max 25600
+		0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02, // X, 16 bit absolute
+		0x26, 0x80, 0x3E, 0x09, 0x31, 0x81, 0x02, // Logical Max 16000, Y
+		0x09, 0x38, // Usage (Wheel)
+		0x15, 0x81, 0x25, 0x7F, // Logical Min -127, Logical Max 127
+		0x75, 0x08, 0x95, 0x01, 0x81, 0x06, // Wheel, 8 bit relative
+		0x05, 0x0C, 0x0A, 0x38, 0x02, 0x81, 0x06, // Consumer, AC pan
+		0xC0, 0xC0 // End Collection, End Collection
+	};
+	// The fixed part occupies seven payload bytes, the rest is padding.
+	const size_t used = 7;
+	if (payloadLen < used)
+		return 0;
+	const size_t pad = payloadLen - used;
+	size_t need = sizeof(kHead) + sizeof(kBody);
+	if (pad > 0)
+		need += 6; // Report Size, Report Count, Input and the padding byte
+	if (need > cap)
+		return 0;
+
+	size_t n = 0;
+	memcpy(out + n, kHead, sizeof(kHead));
+	n += sizeof(kHead);
+	memcpy(out + n, kBody, sizeof(kBody));
+	n += sizeof(kBody);
+	out[7] = rid; // the report id byte inside kBody
+	if (pad > 0) {
+		out[n++] = 0x75; // Report Size
+		out[n++] = 0x08;
+		out[n++] = 0x95; // Report Count
+		out[n++] = static_cast<uint8_t>(pad);
+		out[n++] = 0x81; // Input, constant
+		out[n++] = 0x01;
+	}
+	return n;
+}
+
+// Extend a touch panel report descriptor with an absolute mouse collection.
+//
+// The original digitizer collection is kept intact, so the device feature
+// report stays available, and an additional mouse collection describes the
+// reports that this module synthesises.
+static bool drcRebuildTouchDescriptor(uint8_t *buf, size_t len, size_t &outLen) {
+	if (!buf || len < 16)
+		return false;
+
+	const auto info = drcSurveyDescriptor(buf, len);
+	if (!info.found)
+		return false;
+	// The digitizer ranges are the only reliable signature of the panel.
+	if (!info.hasMaxX || !info.hasMaxY)
+		return false;
+
+	// The panel input report is 248 bits, 31 bytes. The frame on the wire
+	// carries one leading report id byte, so the frame is 32 bytes.
+	size_t payloadLen = (info.reportBits + 7) / 8;
+	if (payloadLen < 7) {
+		// Fall back to the known geometry of the raw report.
+		payloadLen = 31;
+	}
+
+	const uint8_t rid = drcPickMouseReportID(buf, len);
+	uint8_t mouse[96] {};
+	const size_t mouseLen = drcBuildMouseCollection(mouse, sizeof(mouse), rid, payloadLen);
+	if (mouseLen == 0)
+		return false;
+	if (len + mouseLen > 2048)
+		return false;
+
+	memcpy(buf + len, mouse, mouseLen);
+	outLen = len + mouseLen;
+	drcTouchMouseRID = rid;
+	drcTouchDiag[15] = info.reportBits;
+	return true;
+}
+
+// Clamp the invalid 255 logical maximum of a HID report descriptor.
+//
+// The magnet input suite declares byte sized vendor fields with a logical
+// minimum of zero and a logical maximum of 255. The system reads such a
+// field as a signed range and misinterprets the report, so the maximum is
+// lowered to 127.
+//
+// The pattern is the pair of a logical minimum of zero and a logical maximum
+// of 255. The value byte follows the two byte prefix of the maximum, so the
+// repair is a single byte change and the descriptor keeps its length.
+//
+//   15 00    Logical Minimum (0)
+//   25 FF    Logical Maximum (255)  ->  25 7F
+static uint32_t drcPatchLogicalMax(uint8_t *buf, size_t len) {
+	if (!buf || len < 4)
+		return 0;
+
+	uint32_t repairs = 0;
+	for (size_t i = 0; i + 3 < len; ++i) {
+		if (buf[i] != 0x15 || buf[i + 1] != 0x00)
+			continue;
+		if (buf[i + 2] != 0x25 || buf[i + 3] != 0xFF)
+			continue;
+		buf[i + 3] = 0x7F;
+		++repairs;
+	}
+	return repairs;
+}
+
+// Upgrade the mouse collection of the precision touchpad descriptor.
+//
+// The touchpad declares a four button mouse without wheel and without
+// horizontal scroll. The collection is replaced with a six button mouse that
+// carries a vertical wheel and an AC pan, so the system provides the
+// scrolling behaviour of a real trackpad.
+//
+// The report descriptor of the touchpad is 679 bytes long and the mouse
+// collection starts at offset 126.
+static uint32_t drcPatchTrackpadMouse(uint8_t *buf, size_t len) {
+	if (!buf || len != 679)
+		return 0;
+	if (!(buf[126] == 0x05 && buf[127] == 0x01 && buf[128] == 0x09 && buf[129] == 0x02 &&
+	      buf[130] == 0xA1 && buf[131] == 0x01 && buf[132] == 0x85 && buf[133] == 0x0C))
+		return 0;
+
+	static constexpr uint8_t kRid0cPatch[62] {
+		0x05, 0x01, 0x09, 0x02, 0xA1, 0x01,       // UsagePage(GD), Usage(Mouse), Coll(App)
+		0x85, 0x0C,                               // ReportID(0x0C)
+		0x09, 0x01, 0xA1, 0x00,                   // Usage(Pointer), Coll(Phys)
+		0x05, 0x09, 0x19, 0x01, 0x29, 0x05,       // UsagePage(Button), Min(1), Max(5)
+		0x15, 0x00, 0x25, 0x01,                   // LogMin(0), LogMax(1)
+		0x75, 0x01, 0x95, 0x05, 0x81, 0x02,       // 5x1b Data,Var,Abs (Buttons)
+		0x95, 0x03, 0x81, 0x01,                   // 3x1b Const (Pad)
+		0x05, 0x01,                               // UsagePage(GD)
+		0x09, 0x30, 0x09, 0x31, 0x09, 0x38,       // Usage(X), Usage(Y), Usage(Wheel)
+		0x16, 0x81, 0xFF, 0x25, 0x7F,             // LogMin(-127), LogMax(127)
+		0x75, 0x08, 0x95, 0x03, 0x81, 0x06,       // 3x8b Data,Var,Rel (dx, dy, wheel)
+		0x05, 0x0C, 0x0A, 0x38, 0x02,             // UsagePage(Consumer), Usage(AC Pan)
+		0x95, 0x01, 0x81, 0x06,                   // 1x8b Data,Var,Rel (ac_pan)
+		0xC0, 0xC0                                // EndColl, EndColl
+	};
+	memcpy(buf + 126, kRid0cPatch, sizeof(kRid0cPatch));
+	return 1;
+}
+
+// Repair a descriptor of the magnet input suite.
+//
+// Both repairs are applied in place, the descriptor keeps its length.
+uint32_t DRCTouch::patchDescriptor(uint8_t *buf, size_t len) {
+	uint32_t repairs = drcPatchLogicalMax(buf, len);
+	repairs += drcPatchTrackpadMouse(buf, len);
+	return repairs;
+}
+
+static IOReturn drcWrapParseReportDesc(void *dev, IOMemoryDescriptor *report, uint32_t options) {
+	__atomic_fetch_add(&drcTouchDiag[1], 1, __ATOMIC_RELAXED);
+
+	if (report && dev && drcIsTouchHIDService(dev)) {
+		const auto len = report->getLength();
+		if (len >= 16 && len <= 2048) {
+			// The descriptor buffer is static storage, the kernel stack budget
+			// of this project does not allow a two kilobyte frame.
+			static uint8_t tmp[2048];
+			if (report->readBytes(0, tmp, len) == len) {
+				drcTouchDiag[3] = static_cast<uint32_t>(len);
+
+				// The vendor fields of both interfaces carry a broken
+				// logical maximum, repair it before the system parses it.
+				drcPatchLogicalMax(tmp, len);
+				// The touchpad mouse collection is upgraded in place.
+				drcPatchTrackpadMouse(tmp, len);
+
+				size_t newLen = len;
+				if (drcRebuildTouchDescriptor(tmp, len, newLen)) {
+					drcTouchDiag[2] = 1;
+					drcTouchDiag[4] = static_cast<uint32_t>(newLen);
+					drcTouchDiag[5] = drcTouchMouseRID;
+					// Publish the repaired descriptor for offline inspection.
+					if (auto osd = OSData::withBytes(tmp, static_cast<unsigned int>(newLen))) {
+						static_cast<IOService *>(dev)->setProperty("DRCTouchReportDescriptor", osd);
+						osd->release();
+					}
+					if (auto md = IOBufferMemoryDescriptor::withBytes(tmp, newLen, kIODirectionOut)) {
+						md->prepare(kIODirectionOut);
+						const IOReturn r =
+							FunctionCast(drcWrapParseReportDesc, drcOrgParseReportDesc)(dev, md, options);
+						md->complete(kIODirectionOut);
+						md->release();
+						return r;
+					}
+				}
+			}
+		}
+	}
+	return FunctionCast(drcWrapParseReportDesc, drcOrgParseReportDesc)(dev, report, options);
+}
+
+#pragma mark - Precision touchpad bridge
+
+// Binary verified VoodooInput 1.1.7 ABI (Apple Magic Trackpad 2 simulator).
+static constexpr uint32_t kDRCVoodooTrackpadMsg = 0x3039U;
+struct DRCVoodooDims {
+	uint32_t x;
+	uint32_t y;
+	uint8_t pressure;
+	uint8_t width;
+	uint8_t pad[2];
+};
+struct DRCVoodooTransducer {
+	uint64_t timestamp;
+	uint32_t fingerType;         // 2=Index, 3=Middle, 4=Ring, 5=Little, 1=Thumb
+	uint32_t secondaryId;        // Contact ID (0..14)
+	uint32_t type;               // 1 = Finger
+	bool isValid;
+	bool isPhysicalButtonDown;
+	bool isTransducerActive;
+	bool supportsPressure;
+	DRCVoodooDims currentCoordinates;
+	DRCVoodooDims previousCoordinates;
+	uint32_t padTail[2];
+};
+static_assert(sizeof(DRCVoodooTransducer) == 0x38, "VoodooInputTransducer must be 0x38 bytes");
+struct DRCVoodooEvent {
+	uint8_t contact_count;
+	uint8_t pad[7];
+	uint64_t timestamp;
+	DRCVoodooTransducer transducers[10];
+};
+static_assert(offsetof(DRCVoodooEvent, timestamp) == 0x08, "VoodooInputEvent timestamp offset");
+static_assert(offsetof(DRCVoodooEvent, transducers) == 0x10, "VoodooInputEvent transducers offset");
+
+// Previous frame finger tracker, so a lifted finger is reported cleanly.
+struct DRCViFinger { bool active; uint8_t cid; uint32_t x; uint32_t y; uint32_t ftype; };
+static DRCViFinger drcViPrev[5] {};
+static bool drcViPrevPhysBtn = false;
+
+static IOService *drcTrackpadNub = nullptr;
+
+// Number of touchpad reports that are held back while VoodooInput attaches.
+static uint32_t drcPadWaiting = 0;
+
+// Fallback relative mouse state, used when VoodooInput did not attach.
+static int drcPadPrevN = 0;
+static uint8_t drcPadPrevCid = 0xFF;
+static int drcPadPrevX = 0;
+static int drcPadPrevY = 0;
+static int drcPadPrevCx = 0;
+static int drcPadPrevCy = 0;
+static int drcPadAccX = 0;
+static int drcPadAccY = 0;
+static int drcPadScrollAccX = 0;
+static int drcPadScrollAccY = 0;
+static uint8_t drcPadHeldBtn = 0;
+static uint8_t drcPadLastSentBtn = 0;
+static bool drcPadPrevPhysBtn = false;
+
+// Publish the nub VoodooInput attaches to.
+//
+// The nub is created when the first touchpad report arrives, so VoodooInput
+// has been loaded already and matches the service on publication.
+static void drcPublishTrackpadNub() {
+	if (drcTrackpadNub)
+		return;
+	auto plat = IOService::getPlatform();
+	if (!plat)
+		return;
+	auto dict = OSDictionary::withCapacity(8);
+	if (!dict)
+		return;
+	dict->setObject("VoodooInputSupported", kOSBooleanTrue);
+	auto setU32 = [&](const char *k, uint32_t v) {
+		if (auto n = OSNumber::withNumber(static_cast<unsigned long long>(v), 32)) {
+			dict->setObject(k, n);
+			n->release();
+		}
+	};
+	setU32("IOFBTransform", 0);
+	setU32("Logical Max X", DRC_PAD_MAX_X);
+	setU32("Logical Max Y", DRC_PAD_MAX_Y);
+	setU32("Physical Max X", 11250); // 112.50 mm
+	setU32("Physical Max Y", 5510);  //  55.10 mm
+	if (auto s = OSString::withCString("Huawei MateBook E Trackpad")) {
+		dict->setObject("Product", s);
+		s->release();
+	}
+	auto nub = new IOService;
+	if (nub) {
+		if (nub->init(dict)) {
+			nub->setName("DRCTrackpadNub");
+			if (nub->attach(plat)) {
+				nub->registerService();
+				drcTrackpadNub = nub;
+				__atomic_fetch_add(&drcPadDiag[2], 1, __ATOMIC_RELAXED);
+			} else {
+				nub->release();
+			}
+		} else {
+			nub->release();
+		}
+	}
+	dict->release();
+}
+
+// Forward a touchpad report to VoodooInput as a Magic Trackpad 2.
+//
+// Returns true when the report was consumed by the bridge.
+static bool drcForwardToVoodooInput(int n, const uint8_t *cids, const int *fx, const int *fy, bool physBtn) {
+	if (!drcTrackpadNub) {
+		drcPublishTrackpadNub();
+		return false;
+	}
+	// The nub exists but VoodooInput has not attached yet. The report is
+	// handled by the fallback path until the client shows up.
+	if (drcTrackpadNub->getClient() == nullptr)
+		return false;
+
+	DRCVoodooEvent evt {};
+	clock_get_uptime(&evt.timestamp);
+	uint8_t cnt = 0;
+	static constexpr uint32_t kFtypes[5] { 2, 3, 4, 5, 1 }; // Index, Middle, Ring, Little, Thumb
+	DRCViFinger cur[5] {};
+	for (int i = 0; i < n && cnt < 10; ++i) {
+		uint32_t ft = kFtypes[i];
+		// Preserve the previous finger type of the same contact.
+		for (int p = 0; p < 5; ++p) {
+			if (drcViPrev[p].active && drcViPrev[p].cid == cids[i]) {
+				ft = drcViPrev[p].ftype;
+				break;
+			}
+		}
+		cur[i] = { true, cids[i], static_cast<uint32_t>(fx[i]), static_cast<uint32_t>(fy[i]), ft };
+		auto &t = evt.transducers[cnt++];
+		t.timestamp = evt.timestamp;
+		t.fingerType = ft;
+		t.secondaryId = cids[i];
+		t.type = 1; // DigitizerTransducerType::Finger
+		t.isValid = true;
+		t.isPhysicalButtonDown = physBtn;
+		t.isTransducerActive = true;
+		t.supportsPressure = false;
+		t.currentCoordinates.x = static_cast<uint32_t>(fx[i]);
+		t.currentCoordinates.y = static_cast<uint32_t>(fy[i]);
+	}
+	// Include a finger that just lifted this frame, marked inactive.
+	for (int p = 0; p < 5 && cnt < 10; ++p) {
+		if (!drcViPrev[p].active)
+			continue;
+		bool stillHere = false;
+		for (int i = 0; i < n; ++i) {
+			if (cids[i] == drcViPrev[p].cid) {
+				stillHere = true;
+				break;
+			}
+		}
+		if (!stillHere) {
+			auto &t = evt.transducers[cnt++];
+			t.timestamp = evt.timestamp;
+			t.fingerType = drcViPrev[p].ftype;
+			t.secondaryId = drcViPrev[p].cid;
+			t.type = 1;
+			t.isValid = true;
+			t.isPhysicalButtonDown = physBtn;
+			t.isTransducerActive = false;
+			t.supportsPressure = false;
+			t.currentCoordinates.x = drcViPrev[p].x;
+			t.currentCoordinates.y = drcViPrev[p].y;
+		}
+	}
+	for (int i = 0; i < 5; ++i)
+		drcViPrev[i] = cur[i];
+	evt.contact_count = cnt;
+	if (cnt == 0)
+		evt.transducers[0].isPhysicalButtonDown = physBtn;
+	if (cnt > 0 || physBtn != drcViPrevPhysBtn) {
+		drcViPrevPhysBtn = physBtn;
+		drcTrackpadNub->messageClients(kDRCVoodooTrackpadMsg, &evt);
+		__atomic_fetch_add(&drcPadDiag[1], 1, __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
+// Translate a touchpad report into a relative mouse report.
+//
+// Used when VoodooInput did not attach, so the touchpad still moves the
+// pointer. The report id becomes the fallback mouse id and the payload
+// carries the relative movement, the wheel and the AC pan.
+static void drcTranslatePadFallback(int n, const uint8_t *cids, const int *fx, const int *fy, bool physBtn,
+	uint8_t *out) {
+	if (physBtn && !drcPadPrevPhysBtn) {
+		// Two fingers or the lower right corner are the right button.
+		if (n >= 2 || (n == 1 && fx[0] > 1050 && fy[0] > 550))
+			drcPadHeldBtn = 2;
+		else
+			drcPadHeldBtn = 1;
+	} else if (!physBtn && drcPadPrevPhysBtn) {
+		drcPadHeldBtn = 0;
+	}
+	drcPadPrevPhysBtn = physBtn;
+
+	int outDx = 0, outDy = 0, outWheel = 0, outPan = 0;
+	if (drcPadPrevN == 0 && n > 0) {
+		drcPadAccX = 0;
+		drcPadAccY = 0;
+		drcPadScrollAccX = 0;
+		drcPadScrollAccY = 0;
+	}
+	if (n == 1) {
+		if (drcPadPrevN == 1 && cids[0] == drcPadPrevCid) {
+			const int rdx = fx[0] - drcPadPrevX;
+			const int rdy = fy[0] - drcPadPrevY;
+			// A jump is not a movement.
+			if (rdx > -260 && rdx < 260 && rdy > -260 && rdy < 260) {
+				drcPadAccX += rdx * 14;
+				drcPadAccY += rdy * 14;
+				outDx = drcPadAccX / 10;
+				outDy = drcPadAccY / 10;
+				drcPadAccX -= outDx * 10;
+				drcPadAccY -= outDy * 10;
+			}
+		}
+		drcPadPrevCid = cids[0];
+		drcPadPrevX = fx[0];
+		drcPadPrevY = fy[0];
+	} else if (n == 2) {
+		const int cx = (fx[0] + fx[1]) / 2;
+		const int cy = (fy[0] + fy[1]) / 2;
+		if (drcPadPrevN == 2) {
+			const int dcx = cx - drcPadPrevCx;
+			const int dcy = cy - drcPadPrevCy;
+			if (dcx > -200 && dcx < 200 && dcy > -200 && dcy < 200) {
+				drcPadScrollAccY += dcy;
+				drcPadScrollAccX += dcx;
+				while (drcPadScrollAccY >= 14) {
+					++outWheel;
+					drcPadScrollAccY -= 14;
+				}
+				while (drcPadScrollAccY <= -14) {
+					--outWheel;
+					drcPadScrollAccY += 14;
+				}
+				while (drcPadScrollAccX >= 18) {
+					--outPan;
+					drcPadScrollAccX -= 18;
+				}
+				while (drcPadScrollAccX <= -18) {
+					++outPan;
+					drcPadScrollAccX += 18;
+				}
+			}
+		} else {
+			drcPadScrollAccX = 0;
+			drcPadScrollAccY = 0;
+		}
+		drcPadPrevCx = cx;
+		drcPadPrevCy = cy;
+	} else if (n == 0) {
+		drcPadPrevCid = 0xFF;
+	}
+	drcPadPrevN = n;
+
+	out[0] = DRC_TOUCH_RID_FALLBACK;
+	out[1] = drcPadHeldBtn;
+	out[2] = static_cast<uint8_t>(drcClampI8(outDx));
+	out[3] = static_cast<uint8_t>(drcClampI8(outDy));
+	out[4] = static_cast<uint8_t>(drcClampI8(outWheel));
+	out[5] = static_cast<uint8_t>(drcClampI8(outPan));
+	drcPadLastSentBtn = drcPadHeldBtn;
+}
+
+// How a touchpad report was handled.
+enum DRCPadResult {
+	DRCPadUnhandled,   // the report does not belong to the touchpad
+	DRCPadForwarded,   // rewritten in place, the report is passed on
+	DRCPadConsumed,    // handed to VoodooInput, the report is not passed on
+};
+
+// Handle a precision touchpad report.
+//
+// The report carries five contacts of five bytes each:
+//
+//   byte 0  contact flags, bit 0 marks a contact, bit 1 marks the tip
+//   byte 1  contact identifier in bits 2 to 5
+//   byte 2  X low,  byte 3 X high
+//   byte 4  Y low,  byte 5 Y high
+//
+// and the physical button state in byte 29.
+static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescriptor *report,
+	uint32_t rtype, uint32_t opts) {
+	if (!dev || !report || rtype != 0)
+		return DRCPadUnhandled;
+	if (!drcIsTouchHIDService(dev))
+		return DRCPadUnhandled;
+
+	const size_t len = report->getLength();
+	if (len < 30 || len > 64)
+		return DRCPadUnhandled;
+
+	uint8_t buf[64] {};
+	if (report->readBytes(0, buf, len) != len)
+		return DRCPadUnhandled;
+	if (buf[0] != DRC_TOUCH_RID_PAD)
+		return DRCPadUnhandled;
+
+	int n = 0;
+	uint8_t cids[5] {};
+	int fx[5] {}, fy[5] {};
+	for (int k = 0; k < 5; ++k) {
+		const size_t off = 1 + static_cast<size_t>(k) * 5;
+		const bool conf = (buf[off] & 0x01) != 0;
+		const bool tip = (buf[off] & 0x02) != 0;
+		if (tip && conf) {
+			cids[n] = (buf[off] >> 2) & 0x0F;
+			fx[n] = static_cast<int>(buf[off + 1] | (uint16_t(buf[off + 2]) << 8));
+			fy[n] = static_cast<int>(buf[off + 3] | (uint16_t(buf[off + 4]) << 8));
+			if (fx[n] < 0)
+				fx[n] = 0;
+			else if (fx[n] > DRC_PAD_MAX_X)
+				fx[n] = DRC_PAD_MAX_X;
+			if (fy[n] < 0)
+				fy[n] = 0;
+			else if (fy[n] > DRC_PAD_MAX_Y)
+				fy[n] = DRC_PAD_MAX_Y;
+			++n;
+		}
+	}
+	const bool physBtn = (buf[29] & 0x01) != 0;
+
+	__atomic_fetch_add(&drcPadDiag[0], 1, __ATOMIC_RELAXED);
+	drcPadDiag[5] = static_cast<uint32_t>(len);
+	drcPadDiag[6] = buf[29];
+	drcPadDiag[7] = static_cast<uint32_t>(n);
+	for (size_t k = 0; k < 32 && k < len; ++k)
+		drcPadRaw[k] = buf[k];
+
+	// Primary path, a native Apple Magic Trackpad 2 through VoodooInput.
+	// The report is consumed, the system must not see the raw multitouch
+	// report a second time.
+	if (drcForwardToVoodooInput(n, cids, fx, fy, physBtn)) {
+		drcPadDiag[3] = 1;
+		return DRCPadConsumed;
+	}
+	drcPadDiag[3] = 0;
+
+	// The nub exists but VoodooInput has not attached yet. The report is
+	// held back, the fallback must not run before the native path is
+	// available, it would create a second mouse next to the trackpad.
+	if (drcTrackpadNub && ++drcPadWaiting < DRC_PAD_FALLBACK_AFTER)
+		return DRCPadConsumed;
+	drcPadWaiting = 0;
+
+	// Fallback path, a relative mouse without VoodooInput. The report id
+	// becomes the fallback mouse id and the payload carries the relative
+	// movement, the wheel and the AC pan.
+	uint8_t out[64] {};
+	drcTranslatePadFallback(n, cids, fx, fy, physBtn, out);
+	report->writeBytes(0, out, len);
+	__atomic_fetch_add(&drcPadDiag[4], 1, __ATOMIC_RELAXED);
+	(void)ts;
+	(void)opts;
+	return DRCPadForwarded;
+}
+
+#pragma mark - Report translation
+
+/**
+ *  Rewrite one touch panel report into an absolute mouse report.
+ *
+ *  The raw report carries five contacts of six bytes each:
+ *
+ *    byte 0  contact flags, bit 0 marks an active contact
+ *    byte 1  contact identifier
+ *    byte 2  X low,  byte 3 X high
+ *    byte 4  Y low,  byte 5 Y high
+ *
+ *  The report id is replaced by the one of the appended mouse collection and
+ *  the first payload bytes carry the mouse data. The report length stays
+ *  the same, so the frame is accepted by the system.
+ *
+ *  Returns true when the report was rewritten.
+ */
+static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *report,
+	uint32_t rtype, uint32_t opts, IOReturn &outRet) {
+	if (!dev || !report || rtype != 0)
+		return false;
+	if (!drcIsTouchHIDService(dev))
+		return false;
+	if (!drcTouchMouseRID)
+		return false;
+
+	const size_t len = report->getLength();
+	if (len < 32 || len > 64)
+		return false;
+
+	uint8_t buf[64] {};
+	if (report->readBytes(0, buf, len) != len)
+		return false;
+	if (buf[0] != DRC_TOUCH_RID_RAW)
+		return false;
+
+	int n = 0;
+	uint16_t fx[5] {}, fy[5] {};
+	for (int k = 0; k < 5; ++k) {
+		const size_t off = 1 + static_cast<size_t>(k) * 6;
+		if (buf[off] & 0x01) {
+			uint16_t x = static_cast<uint16_t>(buf[off + 2] | (uint16_t(buf[off + 3]) << 8));
+			uint16_t y = static_cast<uint16_t>(buf[off + 4] | (uint16_t(buf[off + 5]) << 8));
+			if (x > DRC_TOUCH_MAX_X)
+				x = DRC_TOUCH_MAX_X;
+			if (y > DRC_TOUCH_MAX_Y)
+				y = DRC_TOUCH_MAX_Y;
+			fx[n] = x;
+			fy[n] = y;
+			++n;
+		}
+	}
+
+	__atomic_fetch_add(&drcTouchDiag[6], 1, __ATOMIC_RELAXED);
+	drcTouchDiag[10] = static_cast<uint32_t>(n);
+	drcTouchDiag[11] = buf[1];
+	for (size_t k = 0; k < 32 && k < len; ++k)
+		drcTouchRaw[k] = buf[k];
+
+	bool emit = false;
+	uint8_t btn = 0;
+	uint16_t ox = drcTouchLastX, oy = drcTouchLastY;
+	int wheel = 0, pan = 0;
+
+	if (n == 1) {
+		ox = fx[0];
+		oy = fy[0];
+		drcTouchLastX = ox;
+		drcTouchLastY = oy;
+		// One finger taps and drags. Do not click right after a two finger
+		// scroll, the user is scrolling, not tapping.
+		btn = drcTouchWasMulti ? 0 : 1;
+		emit = true;
+		__atomic_fetch_add(&drcTouchDiag[14], 1, __ATOMIC_RELAXED);
+	} else if (n >= 2) {
+		drcTouchWasMulti = true;
+		const int cx = (static_cast<int>(fx[0]) + static_cast<int>(fx[1])) / 2;
+		const int cy = (static_cast<int>(fy[0]) + static_cast<int>(fy[1])) / 2;
+		ox = static_cast<uint16_t>(cx);
+		oy = static_cast<uint16_t>(cy);
+		drcTouchLastX = ox;
+		drcTouchLastY = oy;
+		btn = 0; // release the button while scrolling
+		if (drcTouchPrevCount >= 2) {
+			const int dcx = cx - drcTouchPrevCx;
+			const int dcy = cy - drcTouchPrevCy;
+			// Ignore jumps, they are not a scroll gesture.
+			if (dcx > -3500 && dcx < 3500 && dcy > -3500 && dcy < 3500) {
+				drcTouchScrollAccY += dcy;
+				drcTouchScrollAccX += dcx;
+				while (drcTouchScrollAccY >= 200) {
+					++wheel;
+					drcTouchScrollAccY -= 200;
+				}
+				while (drcTouchScrollAccY <= -200) {
+					--wheel;
+					drcTouchScrollAccY += 200;
+				}
+				while (drcTouchScrollAccX >= 240) {
+					--pan;
+					drcTouchScrollAccX -= 240;
+				}
+				while (drcTouchScrollAccX <= -240) {
+					++pan;
+					drcTouchScrollAccX += 240;
+				}
+			}
+		} else {
+			drcTouchScrollAccX = 0;
+			drcTouchScrollAccY = 0;
+		}
+		drcTouchPrevCx = cx;
+		drcTouchPrevCy = cy;
+		emit = (drcTouchPrevCount < 2 || wheel != 0 || pan != 0);
+		if (wheel != 0 || pan != 0)
+			__atomic_fetch_add(&drcTouchDiag[13], 1, __ATOMIC_RELAXED);
+	} else if (drcTouchPrevCount > 0) {
+		// All contacts lifted, release the button cleanly.
+		btn = 0;
+		drcTouchWasMulti = false;
+		drcTouchScrollAccX = 0;
+		drcTouchScrollAccY = 0;
+		emit = true;
+		__atomic_fetch_add(&drcTouchDiag[12], 1, __ATOMIC_RELAXED);
+	}
+	drcTouchPrevCount = n;
+	drcTouchDiag[8] = ox;
+	drcTouchDiag[9] = oy;
+
+	// The report id selects the appended mouse collection, the remaining
+	// bytes carry the mouse data. The trailing bytes are declared as
+	// constant padding in the descriptor.
+	buf[0] = drcTouchMouseRID;
+	buf[1] = btn;
+	buf[2] = static_cast<uint8_t>(ox & 0xFF);
+	buf[3] = static_cast<uint8_t>((ox >> 8) & 0xFF);
+	buf[4] = static_cast<uint8_t>(oy & 0xFF);
+	buf[5] = static_cast<uint8_t>((oy >> 8) & 0xFF);
+	buf[6] = static_cast<uint8_t>(drcClampI8(wheel));
+	buf[7] = static_cast<uint8_t>(drcClampI8(pan));
+
+	report->writeBytes(0, buf, len);
+	__atomic_fetch_add(&drcTouchDiag[7], 1, __ATOMIC_RELAXED);
+	outRet = kIOReturnSuccess;
+	(void)ts;
+	(void)opts;
+	(void)emit;
+	return true;
+}
+
+static IOReturn drcWrapHandleRepTime(void *dev, uint64_t ts, IOMemoryDescriptor *report, uint32_t rtype, uint32_t opts) {
+	IOReturn tr = kIOReturnSuccess;
+	if (drcTranslateTouchReport(dev, ts, report, rtype, opts, tr))
+		return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
+	switch (drcTranslatePadReport(dev, ts, report, rtype, opts)) {
+		case DRCPadForwarded:
+			return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
+		case DRCPadConsumed:
+			return kIOReturnSuccess;
+		case DRCPadUnhandled:
+			break;
+	}
+	return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
+}
+
+// The asynchronous path cannot drop a report, the completion would stall.
+// The payload is rewritten in place and the report is passed on.
+static IOReturn drcWrapHandleRepAsync(void *dev, uint64_t ts, IOMemoryDescriptor *report, uint32_t rtype,
+	uint32_t opts, uint32_t timeout, void *comp) {
+	IOReturn tr = kIOReturnSuccess;
+	drcTranslateTouchReport(dev, ts, report, rtype, opts, tr);
+	drcTranslatePadReport(dev, ts, report, rtype, opts);
+	return FunctionCast(drcWrapHandleRepAsync, drcOrgHandleRepAsync)(dev, ts, report, rtype, opts, timeout, comp);
+}
+
+// The interface path delivers the reports of the individual interfaces.
+static void drcWrapIfaceHandleRep(void *iface, uint64_t ts, IOMemoryDescriptor *report, uint32_t rtype, uint32_t opts) {
+	IOReturn tr = kIOReturnSuccess;
+	drcTranslateTouchReport(iface, ts, report, rtype, opts, tr);
+	drcTranslatePadReport(iface, ts, report, rtype, opts);
+	FunctionCast(drcWrapIfaceHandleRep, drcOrgIfaceHandleRep)(iface, ts, report, rtype, opts);
+}
+
+#pragma mark - Diagnostics
+
+static bool drcTouchDiagSerialize(void *, void *, OSSerialize *s) {
+	auto d = OSData::withBytes(drcTouchDiag, sizeof(drcTouchDiag));
+	if (!d)
+		return false;
+	const bool ok = d->serialize(s);
+	d->release();
+	return ok;
+}
+
+static bool drcTouchRawSerialize(void *, void *, OSSerialize *s) {
+	auto d = OSData::withBytes(drcTouchRaw, sizeof(drcTouchRaw));
+	if (!d)
+		return false;
+	const bool ok = d->serialize(s);
+	d->release();
+	return ok;
+}
+
+static bool drcPadDiagSerialize(void *, void *, OSSerialize *s) {
+	auto d = OSData::withBytes(drcPadDiag, sizeof(drcPadDiag));
+	if (!d)
+		return false;
+	const bool ok = d->serialize(s);
+	d->release();
+	return ok;
+}
+
+static bool drcPadRawSerialize(void *, void *, OSSerialize *s) {
+	auto d = OSData::withBytes(drcPadRaw, sizeof(drcPadRaw));
+	if (!d)
+		return false;
+	const bool ok = d->serialize(s);
+	d->release();
+	return ok;
+}
+
+#pragma mark - Registration
+
+static const char *drcTouchHIDPaths[] { "/System/Library/Extensions/IOHIDFamily.kext/Contents/MacOS/IOHIDFamily" };
+
+static KernelPatcher::KextInfo drcTouchKexts[] {
+	{ "com.apple.iokit.IOHIDFamily", drcTouchHIDPaths, 1, { true }, {}, KernelPatcher::KextInfo::Unloaded },
+};
+
+static void drcProcessTouchKext(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	if (index != drcTouchKexts[0].loadIndex)
+		return;
+
+	KernelPatcher::RouteRequest req("__ZN11IOHIDDevice21parseReportDescriptorEP18IOMemoryDescriptorj",
+		drcWrapParseReportDesc, drcOrgParseReportDesc);
+	if (patcher.routeMultiple(index, &req, 1, address, size))
+		drcTouchDiag[0] |= 1U;
+	patcher.clearError();
+
+	KernelPatcher::RouteRequest rht("__ZN11IOHIDDevice20handleReportWithTimeEyP18IOMemoryDescriptor15IOHIDReportTypej",
+		drcWrapHandleRepTime, drcOrgHandleRepTime);
+	if (patcher.routeMultiple(index, &rht, 1, address, size))
+		drcTouchDiag[0] |= 2U;
+	patcher.clearError();
+
+	KernelPatcher::RouteRequest rha("__ZN11IOHIDDevice25handleReportWithTimeAsyncEyP18IOMemoryDescriptor15IOHIDReportTypejjP15IOHIDCompletion",
+		drcWrapHandleRepAsync, drcOrgHandleRepAsync);
+	if (patcher.routeMultiple(index, &rha, 1, address, size))
+		drcTouchDiag[0] |= 4U;
+	patcher.clearError();
+
+	KernelPatcher::RouteRequest rih("__ZN14IOHIDInterface12handleReportEyP18IOMemoryDescriptor15IOHIDReportTypej",
+		drcWrapIfaceHandleRep, drcOrgIfaceHandleRep);
+	if (patcher.routeMultiple(index, &rih, 1, address, size))
+		drcTouchDiag[0] |= 8U;
+	patcher.clearError();
+}
+
+bool DRCTouch::armed() {
+	return drcTouchArmed;
+}
+
+void DRCTouch::init() {
+	if (drcTouchArmed)
+		return;
+	drcTouchArmed = true;
+
+	// The module is harmless on other hardware, the hooks only act on the
+	// matching vendor and product identifiers.
+	lilu.onKextLoadForce(drcTouchKexts, arrsize(drcTouchKexts), drcProcessTouchKext, nullptr);
+
+	if (auto d = OSSerializer::forTarget(nullptr, drcTouchDiagSerialize)) {
+		IORegistryEntry::getRegistryRoot()->setProperty("DRCTouchDiag", d);
+		d->release();
+	}
+	if (auto d = OSSerializer::forTarget(nullptr, drcTouchRawSerialize)) {
+		IORegistryEntry::getRegistryRoot()->setProperty("DRCTouchRaw", d);
+		d->release();
+	}
+	if (auto d = OSSerializer::forTarget(nullptr, drcPadDiagSerialize)) {
+		IORegistryEntry::getRegistryRoot()->setProperty("DRCTrackpadDiag", d);
+		d->release();
+	}
+	if (auto d = OSSerializer::forTarget(nullptr, drcPadRawSerialize)) {
+		IORegistryEntry::getRegistryRoot()->setProperty("DRCTrackpadRaw", d);
+		d->release();
+	}
+}

@@ -65,8 +65,9 @@ struct TGLDPAltSignal {
  template<typename Access>
  static bool program(uint32_t mask,uint32_t lanes,uint32_t rate,
                      uint32_t swing,uint32_t emphasis,Access access) {
+  // Stage 6M: Allow HBR3 (rate == 30 = 8.1 Gbps) on TGL Dekel PHY DP-Alt (Linux i915 uses tgl_dkl_phy_trans_dp_hbr2 for both HBR2 & HBR3!)
   if(!mask || mask>15 || (lanes!=1 && lanes!=2 && lanes!=4) ||
-     (rate!=6 && rate!=10 && rate!=20) || swing>3 || emphasis>3 || swing+emphasis>3)return false;
+     (rate!=6 && rate!=10 && rate!=20 && rate!=30) || swing>3 || emphasis>3 || swing+emphasis>3)return false;
   unsigned count=0;for(unsigned bit=0;bit<4;++bit)count+=(mask>>bit)&1;
   if(count<lanes)return false;
   static const uint32_t table[10][3] {

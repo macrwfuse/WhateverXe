@@ -1,4 +1,5 @@
 #include "kern_display13_color.hpp"
+#include "kern_drc_touch.hpp"
 #include <mach/clock.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -128,6 +129,7 @@ void endTGLBootMode(void *path) {
 #include <Headers/kern_iokit.hpp>
 
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMapper.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
@@ -312,6 +314,1373 @@ static bool adlnFixedSysMemEnabled=true; // Latched from the native layout befor
 static bool tglPcodeGateSerialize(void *,void *,OSSerialize *);
 static bool tglPcodeEDRAMSerialize(void *,void *,OSSerialize *);
 static bool tglTCBootstrapSerialize(void *,void *,OSSerialize *);
+static bool drcLiveHPDSerialize(void *,void *,OSSerialize *);
+static bool drcLiveIOMRSerialize(void *,void *,OSSerialize *);
+static bool drcDsiLive = false;
+static inline bool drcDsiEnabled() {
+ static int s = -1;
+ if (s < 0) s = checkKernelArgument("-wex-drc-dsi") ? 1 : 0;
+ return s > 0;
+}
+static uint32_t drcBootDDI = 0;
+static uint32_t drcBootDPCLKA = 0;
+static IOACPIPlatformDevice *drcECDevice = nullptr;
+static thread_call_t drcECTimer = nullptr;
+static uint32_t drcECStats[4] {};
+static uint8_t drcECDump[128] {};
+static bool drcECDumpDone = false;
+static uint32_t drcBLDiag[4] {}; // [0]=calls, [1]=lastRaw, [2]=maxRaw, [3]=last12bit
+static uint32_t drcHIDDiag[8] {}; // [0]=patched679, [1]=patched483, [2]=usbMemHits, [3]=usbBufHits, [4]=hidRouted, [5]=usbRouted, [6]=parseHits, [7]=setPropHits
+static uint32_t drcUSBPipe[16] {}; // [0]=routed, [1]=pipeMask, [2]=totIO, [3]=if0InCnt, [4]=if2InCnt, [5]=if0InRet, [6]=if2InRet, [7]=if2OutCnt, [8]=reqCnt, [9]=idleFix, [10]=protoCnt, [11]=protoRet, [12..15]=lastReqs
+static uint32_t drcPipeComp[8] {}; // [0]=if0CompCnt, [1]=if0Status, [2]=if0Bytes, [3]=if2CompCnt, [4]=if2Status, [5]=if2Bytes, [6]=devReqRouted, [7]=devReq12d1Hits
+static uint32_t drcPipeProbe[8] {}; // [0]=symOk, [1]=attempts, [2]=lastRet, [3]=lastXfer, [4]=dkLen, [5]=dkTimeout, [6..7]=first8Bytes
+static uint32_t drcXHCIDump[128] {}; // Live xHCI BAR0 PORTSC + DCBAAP Slot/EP Context + TRB dump for HS02 & HS10
+static thread_call_t drcXHCIDumpTimer = nullptr;
+static uint32_t drcUSBResetDiag[16] {}; // [0..4]=rets, [5]=rep02, [6]=rep08, [7]=marker, [8]=rwBlocked, [9]=devStatBefore, [10]=clrRwRet, [11]=devStatAfter, [12]=ep81_83Stat, [13]=get09Ret, [14]=protoBlocked, [15]=get09Xfer
+static uint8_t drcRep09Buf[260] {};
+static uint8_t drcCfgDescBuf[128] {};
+static IOService *drc12d1Dev = nullptr;
+static IOService *drc12d1Client = nullptr;
+static OSObject *drcProbePipeObj = nullptr;
+static thread_call_t drcUSBResetTimer = nullptr;
+static thread_call_t drcPipeProbeTimer = nullptr;
+static mach_vm_address_t drcFnUSBDevReset = 0;
+static mach_vm_address_t drcFnPipeGetState = 0;
+static mach_vm_address_t drcFnPipeClearStall = 0;
+static mach_vm_address_t drcFnPipeSyncIO = 0;
+static mach_vm_address_t drcFnPortReset = 0;
+static thread_call_t drcPortResetTimer = nullptr;
+static bool drcUSBResetDone = false;
+static bool drcPipeProbeDone = false;
+static void *drcPipeIF0In = nullptr;
+static void *drcPipeIF2In = nullptr;
+static void *drcPipeIF0Out = nullptr;
+static void *drcPipeIF2Out = nullptr;
+static mach_vm_address_t drcOrgUSBDevReqMem = 0;
+static mach_vm_address_t drcOrgUSBDevReqBuf = 0;
+static mach_vm_address_t drcOrgUSBDevReqAsyncMem = 0;
+static mach_vm_address_t drcOrgUSBDevReqAsyncBuf = 0;
+static mach_vm_address_t drcOrgDevDevReqAsyncBuf = 0;
+static mach_vm_address_t drcOrgDevDevReqAsyncMem = 0;
+static mach_vm_address_t drcOrgDevDevReqSyncBuf = 0;
+static mach_vm_address_t drcOrgDevDevReqSyncMem = 0;
+static mach_vm_address_t drcOrgUSBCopyPipe = 0;
+static mach_vm_address_t drcOrgUSBPipeIO = 0;
+static mach_vm_address_t drcOrgVHDAClipOut = 0;
+static mach_vm_address_t drcOrgVHDAProbeCodec = 0;
+static uint32_t drcAudioDiag[4] {}; // [0]=routed bits (1=clip,2=probe), [1]=calls4ch, [2]=frames4ch, [3]=skippedCad2
+static bool drcAudioDiagSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcAudioDiag, sizeof(drcAudioDiag));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static void drcWrapVHDAProbeCodec(void *dev, void *codec) {
+ if (codec) {
+  const uint32_t cad = *reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(codec) + 0x08);
+  if (cad == 2U) {
+   // Skip Intel 8086:2812 iGPU HDMI codec (cad=2): when iGPU PG2 powers off during boot,
+   // cad=2 times out -> pinSense=0xFFFFFFFF -> deadlocks VoodooHDAEngine::start & HDAS (60s busy timeout)!
+   *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(codec) + 0x0C) = 0xFFFFFFFFU;
+   __atomic_fetch_add(&drcAudioDiag[3], 1, __ATOMIC_RELAXED);
+   return;
+  }
+ }
+ FunctionCast(drcWrapVHDAProbeCodec, drcOrgVHDAProbeCodec)(dev, codec);
+}
+static IOReturn drcWrapVHDAClipOut(void *engine, const void *mixBuf, void *sampleBuf,
+                                   uint32_t firstSampleFrame, uint32_t numSampleFrames,
+                                   const void *streamFormat, void *audioStream) {
+ if (mixBuf && streamFormat && numSampleFrames > 0) {
+  const uint32_t numCh = *reinterpret_cast<const uint32_t *>(streamFormat);
+  if (numCh == 4U) {
+   // Huawei MateBook E 2022 (DRC-WXX) quad-speaker wiring (verified: Ch1+2=Left, Ch3+4=Right):
+   // Remap macOS CoreAudio stereo [L, R, 0, 0] -> [L, L, R, R] via pure integer bitwise copy (no FPU/XMM!).
+   auto *u = const_cast<uint32_t *>(reinterpret_cast<const uint32_t *>(mixBuf)) +
+             static_cast<size_t>(firstSampleFrame) * 4U;
+   for (uint32_t i = 0; i < numSampleFrames; ++i) {
+    const uint32_t l = u[0];
+    const uint32_t r = u[1];
+    u[1] = l;
+    u[2] = r;
+    u[3] = r;
+    u += 4;
+   }
+   __atomic_fetch_add(&drcAudioDiag[1], 1, __ATOMIC_RELAXED);
+   __atomic_fetch_add(&drcAudioDiag[2], numSampleFrames, __ATOMIC_RELAXED);
+  } else {
+   __atomic_fetch_add(&drcAudioDiag[3], 1, __ATOMIC_RELAXED);
+  }
+ }
+ return FunctionCast(drcWrapVHDAClipOut, drcOrgVHDAClipOut)(
+  engine, mixBuf, sampleBuf, firstSampleFrame, numSampleFrames, streamFormat, audioStream);
+}
+static const char *kextDRCUSBPaths[] { "/System/Library/Extensions/IOUSBHostFamily.kext/Contents/MacOS/IOUSBHostFamily" };
+static const char *kextDRCVHDAPaths[] { "/Library/Extensions/VoodooHDA.kext/Contents/MacOS/VoodooHDA" };
+// The IOHIDFamily routes are owned by the touch module (kern_drc_touch.cpp).
+// Lilu cannot route the same symbol twice, a second route would chain the
+// trampoline and hand out a wrong original pointer, so this table only
+// carries the USB and the audio subsystem.
+static KernelPatcher::KextInfo kextDRCHIDPair[] {
+ { "com.apple.iokit.IOUSBHostFamily", kextDRCUSBPaths, 1, {true}, {}, KernelPatcher::KextInfo::Unloaded },
+ { "org.voodoo.driver.VoodooHDA", kextDRCVHDAPaths, 1, {true}, {}, KernelPatcher::KextInfo::Unloaded },
+};
+static void drcProcessHIDKext(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+static bool drcHIDDiagSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcHIDDiag, sizeof(drcHIDDiag));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+// Repair a HID report descriptor of the magnet input suite.
+//
+// The descriptor arrives over USB before the HID stack parses it, so the
+// broken vendor logical maximum and the plain mouse collection of the
+// touchpad are repaired here already. The touch module applies the same
+// repair again on the descriptor it receives.
+static void drcPatchHIDBuf(uint8_t *buf, size_t len) {
+ if (!buf || len < 4) return;
+ const uint32_t repairs = DRCTouch::patchDescriptor(buf, len);
+ if (repairs) __atomic_fetch_add(&drcHIDDiag[0], repairs, __ATOMIC_RELAXED);
+}
+static void drcPatchHIDMem(IOMemoryDescriptor *mem, size_t len) {
+ if (!mem || len < 4 || len > 2048) return;
+ static uint8_t tmp[2048];
+ if (mem->readBytes(0, tmp, len) != len) return;
+ const uint32_t repairs = DRCTouch::patchDescriptor(tmp, len);
+ if (!repairs) return;
+ mem->writeBytes(0, tmp, len);
+ __atomic_fetch_add(&drcHIDDiag[0], repairs, __ATOMIC_RELAXED);
+}
+static bool drcIs12d1Iface(void *iface);
+static void drcRecordAndFixUSBReq(void *iface, void *reqPtr);
+static IOReturn drcWrapUSBDevReqMem(void *iface, void *req, IOMemoryDescriptor *buf, uint32_t &transferred, uint32_t timeout) {
+ drcRecordAndFixUSBReq(iface, req);
+ const IOReturn r = FunctionCast(drcWrapUSBDevReqMem, drcOrgUSBDevReqMem)(iface, req, buf, transferred, timeout);
+ if (r == kIOReturnSuccess && buf && transferred >= 4 && transferred <= 2048 && drcIs12d1Iface(iface)) {
+  __atomic_fetch_add(&drcHIDDiag[2], 1, __ATOMIC_RELAXED);
+  drcPatchHIDMem(buf, transferred);
+ }
+ return r;
+}
+static IOReturn drcWrapUSBDevReqBuf(void *iface, void *req, void *buf, uint32_t &transferred, uint32_t timeout) {
+ drcRecordAndFixUSBReq(iface, req);
+ const IOReturn r = FunctionCast(drcWrapUSBDevReqBuf, drcOrgUSBDevReqBuf)(iface, req, buf, transferred, timeout);
+ if (r == kIOReturnSuccess && buf && transferred >= 4 && transferred <= 2048 && drcIs12d1Iface(iface)) {
+  __atomic_fetch_add(&drcHIDDiag[3], 1, __ATOMIC_RELAXED);
+  drcPatchHIDBuf(static_cast<uint8_t *>(buf), transferred);
+ }
+ return r;
+}
+static IOReturn drcWrapHandleRepTime(void *dev, uint64_t ts, IOMemoryDescriptor *report, uint32_t rtype, uint32_t opts);
+
+struct DRCUSBReq { uint8_t bmRequestType; uint8_t bRequest; uint16_t wValue; uint16_t wIndex; uint16_t wLength; } __attribute__((packed));
+static bool drcIs12d1Iface(void *iface) {
+ if (!iface) return false;
+ auto svc = static_cast<IOService *>(iface);
+ auto vid = OSDynamicCast(OSNumber, svc->getProperty("idVendor"));
+ auto pid = OSDynamicCast(OSNumber, svc->getProperty("idProduct"));
+ return vid && pid && vid->unsigned32BitValue() == 0x12d1 && pid->unsigned32BitValue() == 0x10b8;
+}
+static bool drcUSBPipeSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcUSBPipe, sizeof(drcUSBPipe));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static void drcRecordAndFixUSBReq(void *iface, void *reqPtr) {
+ if (!reqPtr || !drcIs12d1Iface(iface)) return;
+ auto *r = static_cast<DRCUSBReq *>(reqPtr);
+ const uint32_t idx = __atomic_fetch_add(&drcUSBPipe[8], 1, __ATOMIC_RELAXED);
+ drcUSBPipe[12 + (idx & 3)] = (uint32_t(r->bmRequestType) << 24) | (uint32_t(r->bRequest) << 16) | uint32_t(r->wValue);
+ // Force SET_IDLE duration = 0 (like Linux usbhid) and also send SET_PROTOCOL(1 = Report) on IF2
+ if (r->bmRequestType == 0x21 && r->bRequest == 0x0A && r->wValue != 0) {
+  r->wValue = 0;
+  __atomic_fetch_add(&drcUSBPipe[9], 1, __ATOMIC_RELAXED);
+  if (r->wIndex == 2 && drcOrgUSBDevReqBuf) {
+   DRCUSBReq proto { 0x21, 0x0B, 1, 2, 0 };
+   uint32_t xfer = 0;
+   const IOReturn pr = FunctionCast(drcWrapUSBDevReqBuf, drcOrgUSBDevReqBuf)(iface, &proto, nullptr, xfer, 1000);
+   __atomic_fetch_add(&drcUSBPipe[10], 1, __ATOMIC_RELAXED);
+   drcUSBPipe[11] = static_cast<uint32_t>(pr);
+  }
+ }
+}
+static IOReturn drcWrapUSBDevReqAsyncMem(void *iface, void *req, IOMemoryDescriptor *buf, void *comp, uint32_t timeout) {
+ drcRecordAndFixUSBReq(iface, req);
+ return FunctionCast(drcWrapUSBDevReqAsyncMem, drcOrgUSBDevReqAsyncMem)(iface, req, buf, comp, timeout);
+}
+static IOReturn drcWrapUSBDevReqAsyncBuf(void *iface, void *req, void *buf, void *comp, uint32_t timeout) {
+ drcRecordAndFixUSBReq(iface, req);
+ return FunctionCast(drcWrapUSBDevReqAsyncBuf, drcOrgUSBDevReqAsyncBuf)(iface, req, buf, comp, timeout);
+}
+static void *drcWrapUSBCopyPipe(void *iface, uint8_t addr) {
+ void *pipe = FunctionCast(drcWrapUSBCopyPipe, drcOrgUSBCopyPipe)(iface, addr);
+ if (pipe && drcIs12d1Iface(iface)) {
+  if (addr == 0x83) { drcPipeIF0In = pipe; drcUSBPipe[1] |= 1U; }
+  else if (addr == 0x81) { drcPipeIF2In = pipe; drcUSBPipe[1] |= 2U; }
+  else if (addr == 0x06) { drcPipeIF0Out = pipe; drcUSBPipe[1] |= 4U; }
+  else if (addr == 0x04) { drcPipeIF2Out = pipe; drcUSBPipe[1] |= 8U; }
+ }
+ return pipe;
+}
+struct DRCUSBComp {
+ void *owner;
+ void (*action)(void *owner, void *parameter, IOReturn status, uint32_t bytesTransferred);
+ void *parameter;
+};
+struct DRCPipeCompCtx {
+ void *origOwner;
+ void (*origAction)(void *, void *, IOReturn, uint32_t);
+ void *origParam;
+ uint32_t slot; // 0 = IF0, 1 = IF2
+};
+static DRCPipeCompCtx drcPipeCtx[2] {};
+static bool drcPipeCompSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcPipeComp, sizeof(drcPipeComp));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static void drcPipeCompCB(void *owner, void *, IOReturn status, uint32_t bytesTransferred) {
+ auto *ctx = static_cast<DRCPipeCompCtx *>(owner);
+ const uint32_t base = ctx->slot ? 3U : 0U;
+ __atomic_fetch_add(&drcPipeComp[base + 0], 1, __ATOMIC_RELAXED);
+ drcPipeComp[base + 1] = static_cast<uint32_t>(status);
+ drcPipeComp[base + 2] = bytesTransferred;
+ if (ctx->origAction) ctx->origAction(ctx->origOwner, ctx->origParam, status, bytesTransferred);
+}
+static bool drcCfgDescSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcCfgDescBuf, sizeof(drcCfgDescBuf));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static bool drcUSBResetSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcUSBResetDiag, sizeof(drcUSBResetDiag));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static IOReturn drcWrapDevDevReqSyncBuf(void *dev, IOService *client, void *req, void *buf, uint32_t &xfer, uint32_t timeout);
+static void drcUSBResetTick(thread_call_param_t, thread_call_param_t) {
+ IOService *dev = drc12d1Dev;
+ IOService *cli = drc12d1Client;
+ drc12d1Dev = nullptr;
+ drc12d1Client = nullptr;
+ if (!dev || !cli || !drcOrgDevDevReqSyncBuf) {
+  if (dev) dev->release();
+  if (cli) cli->release();
+  return;
+ }
+ auto sendReq = [&](DRCUSBReq &req, void *buf, uint32_t &xfer) -> IOReturn {
+  return FunctionCast(drcWrapDevDevReqSyncBuf, drcOrgDevDevReqSyncBuf)(dev, cli, &req, buf, xfer, 1000);
+ };
+ // Replay exact Linux usbhid + hid-multitouch init sequence captured via usbmon:
+ // 1. SET_IDLE(0) on IF0
+ DRCUSBReq idle0 { 0x21, 0x0A, 0x0000, 0, 0 };
+ uint32_t xfer = 0;
+ drcUSBResetDiag[0] = static_cast<uint32_t>(sendReq(idle0, nullptr, xfer));
+ // 2. GET_REPORT(Feature 0x02) on IF0 (expected: 02 0a)
+ uint8_t rep02[2] {};
+ DRCUSBReq get02 { 0xA1, 0x01, 0x0302, 0, 2 };
+ xfer = 0;
+ drcUSBResetDiag[1] = static_cast<uint32_t>(sendReq(get02, rep02, xfer));
+ drcUSBResetDiag[5] = (uint32_t(rep02[0]) << 8) | rep02[1];
+ // 3. GET_REPORT(Feature 0x08) on IF2 (expected: 08 05)
+ uint8_t rep08[2] {};
+ DRCUSBReq get08 { 0xA1, 0x01, 0x0308, 2, 2 };
+ xfer = 0;
+ drcUSBResetDiag[2] = static_cast<uint32_t>(sendReq(get08, rep08, xfer));
+ drcUSBResetDiag[6] = (uint32_t(rep08[0]) << 8) | rep08[1];
+ // 4. SET_REPORT(Feature 0x0A = 03) on IF2 (PTP InputMode)
+ uint8_t feat0A[2] { 0x0A, 0x03 };
+ DRCUSBReq set0A { 0x21, 0x09, 0x030A, 2, 2 };
+ xfer = 0;
+ drcUSBResetDiag[3] = static_cast<uint32_t>(sendReq(set0A, feat0A, xfer));
+ // 5. SET_REPORT(Feature 0x0B = 03) on IF2 (Surface + Button Switch)
+ uint8_t feat0B[2] { 0x0B, 0x03 };
+ DRCUSBReq set0B { 0x21, 0x09, 0x030B, 2, 2 };
+ xfer = 0;
+ drcUSBResetDiag[4] = static_cast<uint32_t>(sendReq(set0B, feat0B, xfer));
+ drcUSBResetDiag[7] = 0x49494949U; // Stage 4I marker
+ dev->release();
+ cli->release();
+}
+static void drcRecordAndFixDevReq(void *dev, IOService *client, void *reqPtr) {
+ if (!reqPtr || !drcIs12d1Iface(dev)) return;
+ __atomic_fetch_add(&drcPipeComp[7], 1, __ATOMIC_RELAXED);
+ auto *r = static_cast<DRCUSBReq *>(reqPtr);
+ const uint32_t idx = __atomic_fetch_add(&drcUSBPipe[8], 1, __ATOMIC_RELAXED);
+ drcUSBPipe[12 + (idx & 3)] = (uint32_t(r->bmRequestType) << 24) | (uint32_t(r->bRequest) << 16) | uint32_t(r->wValue);
+ // Stage 4T #1: NEVER send SET_FEATURE(DEVICE_REMOTE_WAKEUP) during active U0 enumeration!
+ // Convert SET_FEATURE(RW=1) -> CLEAR_FEATURE(RW=1) in-place (safe for both sync & async).
+ if (r->bmRequestType == 0x00 && r->bRequest == 0x03 && r->wValue == 0x0001 && r->wIndex == 0 && r->wLength == 0) {
+  r->bRequest = 0x01;
+  __atomic_fetch_add(&drcUSBResetDiag[8], 1, __ATOMIC_RELAXED);
+  return;
+ }
+ // Stage 4T #2: Linux NEVER sends SET_PROTOCOL(1) to 12d1:10b8; rewrite SET_PROTOCOL -> SET_IDLE(0).
+ if (r->bmRequestType == 0x21 && r->bRequest == 0x0B && r->wLength == 0) {
+  r->bRequest = 0x0A;
+  r->wValue = 0;
+  __atomic_fetch_add(&drcUSBResetDiag[14], 1, __ATOMIC_RELAXED);
+  return;
+ }
+ if (r->bmRequestType == 0x21 && r->bRequest == 0x0A && r->wValue != 0) {
+  r->wValue = 0;
+  __atomic_fetch_add(&drcUSBPipe[9], 1, __ATOMIC_RELAXED);
+  if (!drcUSBResetDone && dev && client && drcOrgDevDevReqSyncBuf) {
+   drcUSBResetDone = true;
+   auto sendReq = [&](DRCUSBReq &req, void *buf, uint32_t &xfer) -> IOReturn {
+    return FunctionCast(drcWrapDevDevReqSyncBuf, drcOrgDevDevReqSyncBuf)(dev, client, &req, buf, xfer, 1000);
+   };
+   uint32_t xfer = 0;
+   // Check & clear DEVICE_REMOTE_WAKEUP + check EP 0x81/0x83 halt status
+   uint16_t st0 = 0xFFFF, st1 = 0xFFFF, ep81st = 0xFFFF, ep83st = 0xFFFF;
+   DRCUSBReq getDevSt { 0x80, 0x00, 0, 0, 2 };
+   xfer = 0; sendReq(getDevSt, &st0, xfer); drcUSBResetDiag[9] = st0;
+   DRCUSBReq clrRW { 0x00, 0x01, 1, 0, 0 };
+   xfer = 0; drcUSBResetDiag[10] = static_cast<uint32_t>(sendReq(clrRW, nullptr, xfer));
+   xfer = 0; sendReq(getDevSt, &st1, xfer); drcUSBResetDiag[11] = st1;
+   DRCUSBReq getEp81 { 0x82, 0x00, 0, 0x81, 2 };
+   DRCUSBReq getEp83 { 0x82, 0x00, 0, 0x83, 2 };
+   xfer = 0; sendReq(getEp81, &ep81st, xfer);
+   xfer = 0; sendReq(getEp83, &ep83st, xfer);
+   drcUSBResetDiag[12] = (uint32_t(ep83st) << 16) | ep81st;
+   // Full Linux usbhid + hid-multitouch init sequence (including Feature 0x09 THQA cert!)
+   DRCUSBReq idle0 { 0x21, 0x0A, 0x0000, 0, 0 };
+   xfer = 0; drcUSBResetDiag[0] = static_cast<uint32_t>(sendReq(idle0, nullptr, xfer));
+   uint8_t rep02[2] {};
+   DRCUSBReq get02 { 0xA1, 0x01, 0x0302, 0, 2 };
+   xfer = 0; drcUSBResetDiag[1] = static_cast<uint32_t>(sendReq(get02, rep02, xfer));
+   drcUSBResetDiag[5] = (uint32_t(rep02[0]) << 8) | rep02[1];
+   uint8_t rep08[2] {};
+   DRCUSBReq get08 { 0xA1, 0x01, 0x0308, 2, 2 };
+   xfer = 0; drcUSBResetDiag[2] = static_cast<uint32_t>(sendReq(get08, rep08, xfer));
+   drcUSBResetDiag[6] = (uint32_t(rep08[0]) << 8) | rep08[1];
+   DRCUSBReq get09 { 0xA1, 0x01, 0x0309, 2, 257 };
+   xfer = 0; drcUSBResetDiag[13] = static_cast<uint32_t>(sendReq(get09, drcRep09Buf, xfer));
+   drcUSBResetDiag[15] = xfer;
+   uint8_t feat0A[2] { 0x0A, 0x03 };
+   DRCUSBReq set0A { 0x21, 0x09, 0x030A, 2, 2 };
+   xfer = 0; drcUSBResetDiag[3] = static_cast<uint32_t>(sendReq(set0A, feat0A, xfer));
+   uint8_t feat0B[2] { 0x0B, 0x03 };
+   DRCUSBReq set0B { 0x21, 0x09, 0x030B, 2, 2 };
+   xfer = 0; drcUSBResetDiag[4] = static_cast<uint32_t>(sendReq(set0B, feat0B, xfer));
+   drcUSBResetDiag[7] = 0x54545454U; // Stage 4T marker
+  }
+ }
+}
+static IOReturn drcWrapDevDevReqAsyncBuf(void *dev, IOService *client, void *req, void *buf, void *comp, uint32_t timeout) {
+ drcRecordAndFixDevReq(dev, client, req);
+ return FunctionCast(drcWrapDevDevReqAsyncBuf, drcOrgDevDevReqAsyncBuf)(dev, client, req, buf, comp, timeout);
+}
+static IOReturn drcWrapDevDevReqAsyncMem(void *dev, IOService *client, void *req, IOMemoryDescriptor *buf, void *comp, uint32_t timeout) {
+ drcRecordAndFixDevReq(dev, client, req);
+ return FunctionCast(drcWrapDevDevReqAsyncMem, drcOrgDevDevReqAsyncMem)(dev, client, req, buf, comp, timeout);
+}
+static IOReturn drcWrapDevDevReqSyncBuf(void *dev, IOService *client, void *req, void *buf, uint32_t &xfer, uint32_t timeout) {
+ drcRecordAndFixDevReq(dev, client, req);
+ return FunctionCast(drcWrapDevDevReqSyncBuf, drcOrgDevDevReqSyncBuf)(dev, client, req, buf, xfer, timeout);
+}
+static IOReturn drcWrapDevDevReqSyncMem(void *dev, IOService *client, void *req, IOMemoryDescriptor *buf, uint32_t &xfer, uint32_t timeout) {
+ drcRecordAndFixDevReq(dev, client, req);
+ return FunctionCast(drcWrapDevDevReqSyncMem, drcOrgDevDevReqSyncMem)(dev, client, req, buf, xfer, timeout);
+}
+static bool drcXHCIDumpSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcXHCIDump, sizeof(drcXHCIDump));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static bool drcWritePhys(uint64_t phys, const void *src, size_t len) {
+ if (!phys || !src || !len) return false;
+ auto md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(phys), len, kIODirectionOut);
+ if (!md) return false;
+ const size_t put = md->writeBytes(0, src, len);
+ md->release();
+ return put == len;
+}
+static bool drcReadPhys(uint64_t phys, void *dst, size_t len) {
+ if (!phys || !dst || !len) return false;
+ auto md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(phys), len, kIODirectionIn);
+ if (!md) return false;
+ const size_t got = md->readBytes(0, dst, len);
+ md->release();
+ return got == len;
+}
+static void drcPortResetTick(thread_call_param_t, thread_call_param_t) {
+ if (!drcFnPortReset) return;
+ auto matching = IOService::nameMatching("HS02");
+ if (!matching) return;
+ auto iter = IOService::getMatchingServices(matching);
+ matching->release();
+ if (!iter) return;
+ while (auto obj = iter->getNextObject()) {
+  if (auto svc = OSDynamicCast(IOService, obj)) {
+   drcUSBResetDone = false; // allow Linux init replay on fresh enumeration
+   using PortResetFn = IOReturn (*)(void *, uint32_t);
+   const IOReturn r = reinterpret_cast<PortResetFn>(drcFnPortReset)(svc, 0);
+   drcXHCIDump[15] = static_cast<uint32_t>(r);
+   break;
+  }
+ }
+ iter->release();
+}
+static void drcXHCIDumpTick(thread_call_param_t, thread_call_param_t) {
+ drcXHCIDump[0] = 0x58484349U; // 'XHCI'
+ auto matching = IOService::nameMatching("XHCI");
+ if (!matching) { drcXHCIDump[15] = 1; return; }
+ auto iter = IOService::getMatchingServices(matching);
+ matching->release();
+ if (!iter) { drcXHCIDump[15] = 2; return; }
+ IOPCIDevice *xhci = nullptr;
+ while (auto obj = iter->getNextObject()) {
+  if (auto pci = OSDynamicCast(IOPCIDevice, obj)) {
+   if (pci->configRead32(0) == 0xA0ED8086U) { xhci = pci; break; }
+  }
+ }
+ iter->release();
+ if (!xhci) { drcXHCIDump[15] = 3; return; }
+ auto map = xhci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+ if (!map) { drcXHCIDump[15] = 4; return; }
+ const uintptr_t base = static_cast<uintptr_t>(map->getVirtualAddress());
+ const uint32_t capLen = *reinterpret_cast<volatile uint8_t *>(base + 0x00);
+ const uint32_t hcs1 = *reinterpret_cast<volatile uint32_t *>(base + 0x04);
+ const uint32_t hcc1 = *reinterpret_cast<volatile uint32_t *>(base + 0x10);
+ const uintptr_t op = base + capLen;
+ const uint32_t usbsts = *reinterpret_cast<volatile uint32_t *>(op + 0x04);
+ const uint32_t port1 = *reinterpret_cast<volatile uint32_t *>(op + 0x400 + 0 * 0x10);
+ const uint32_t port2 = *reinterpret_cast<volatile uint32_t *>(op + 0x400 + 1 * 0x10);
+ const uint32_t port10 = *reinterpret_cast<volatile uint32_t *>(op + 0x400 + 9 * 0x10);
+ const uint32_t dcLo = *reinterpret_cast<volatile uint32_t *>(op + 0x30);
+ const uint32_t dcHi = *reinterpret_cast<volatile uint32_t *>(op + 0x34);
+ const uint32_t dboff = *reinterpret_cast<volatile uint32_t *>(base + 0x14) & ~0x3U;
+ const uint64_t dcbaap = (uint64_t(dcHi) << 32) | (dcLo & ~0x3FULL);
+
+ drcXHCIDump[1] = capLen;
+ drcXHCIDump[2] = hcs1;
+ drcXHCIDump[3] = hcc1;
+ drcXHCIDump[4] = usbsts;
+ drcXHCIDump[5] = port1;
+ drcXHCIDump[6] = port2;
+ drcXHCIDump[7] = port10;
+ drcXHCIDump[8] = dcLo;
+ drcXHCIDump[9] = dcHi;
+ const uint32_t ctxSize = (hcc1 & (1U << 2)) ? 64U : 32U;
+ drcXHCIDump[12] = ctxSize;
+ const uint32_t maxSlots = hcs1 & 0xFFU;
+ uint64_t dcbaa[32] {};
+ const uint32_t nSlots = maxSlots < 31 ? maxSlots : 31;
+ if (!drcReadPhys(dcbaap, dcbaa, (nSlots + 1) * sizeof(uint64_t))) { map->release(); drcXHCIDump[15] = 5; return; }
+ static bool drcDoorbellRung = false;
+ for (uint32_t slot = 1; slot <= nSlots; ++slot) {
+  const uint64_t sPhys = dcbaa[slot] & ~0x3FULL;
+  if (!sPhys) continue;
+  uint32_t slotCtx[8] {};
+  if (!drcReadPhys(sPhys, slotCtx, sizeof(slotCtx))) continue;
+  if (((slotCtx[3] >> 27) & 0x1FU) == 0) continue; // skip Disabled slots
+  const uint32_t rootPort = (slotCtx[1] >> 16) & 0xFFU;
+  if (rootPort == 2 && !drcXHCIDump[13]) {
+   drcXHCIDump[10] = slot;
+   drcXHCIDump[13] = 1;
+   for (int i = 0; i < 8; ++i) drcXHCIDump[16 + i] = slotCtx[i];
+   drcReadPhys(sPhys + 1ULL * ctxSize, &drcXHCIDump[24], 32); // DCI 1 = EP0
+   drcReadPhys(sPhys + 3ULL * ctxSize, &drcXHCIDump[32], 32); // DCI 3 = EP 0x81 (IF2 IN)
+   drcReadPhys(sPhys + 7ULL * ctxSize, &drcXHCIDump[40], 32); // DCI 7 = EP 0x83 (IF0 IN)
+   drcReadPhys(sPhys + 8ULL * ctxSize, &drcXHCIDump[48], 32); // DCI 8 = EP 0x04 (IF2 OUT)
+   auto readAndPatchTrb = [](uint32_t *epCtx, uint32_t *dst, uint32_t *dmaOut) {
+    uint64_t tr = (uint64_t(epCtx[3]) << 32) | (epCtx[2] & ~0xFULL);
+    if (!tr) return;
+    drcReadPhys(tr, dst, 64);
+    if (((dst[3] >> 10) & 0x3FU) == 6U) {
+     const uint64_t lnk = (uint64_t(dst[1]) << 32) | (dst[0] & ~0xFULL);
+     if (lnk) { tr = lnk; drcReadPhys(tr, dst, 64); }
+    }
+    // Read TRB[0] DMA buffer (pure read-only, no ISP mutation)
+    if (((dst[3] >> 10) & 0x3FU) == 1U && (dst[3] & 1U)) {
+     const uint64_t dma = (uint64_t(dst[1]) << 32) | dst[0];
+     if (dma && dmaOut) drcReadPhys(dma, dmaOut, 16);
+    }
+   };
+   readAndPatchTrb(&drcXHCIDump[32], &drcXHCIDump[56], &drcXHCIDump[104]); // EP 0x81 TRBs + 16B DMA buf
+   readAndPatchTrb(&drcXHCIDump[40], &drcXHCIDump[88], &drcXHCIDump[108]); // EP 0x83 TRBs + 16B DMA buf
+  } else if (rootPort == 1 && ((slotCtx[0] >> 20) & 0xFU) == 2U && !drcXHCIDump[14]) {
+   // Working Low-Speed USB Mouse (1c4f:0034) behind HS01 hub!
+   drcXHCIDump[11] = slot;
+   drcXHCIDump[14] = 1;
+   for (int i = 0; i < 8; ++i) drcXHCIDump[72 + i] = slotCtx[i];
+   drcReadPhys(sPhys + 3ULL * ctxSize, &drcXHCIDump[80], 32); // Mouse DCI 3 = EP 0x81
+  }
+ }
+ map->release();
+ drcXHCIDump[13] = 0; drcXHCIDump[14] = 0; // allow refresh next tick
+ if (drcXHCIDumpTimer) {
+  uint64_t dl = 0;
+  clock_interval_to_deadline(3000, kMillisecondScale, &dl);
+  thread_call_enter_delayed(drcXHCIDumpTimer, dl);
+ }
+}
+static bool drcPipeProbeSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcPipeProbe, sizeof(drcPipeProbe));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static void drcPipeProbeTick(thread_call_param_t, thread_call_param_t) {
+ OSObject *pobj = drcProbePipeObj;
+ drcProbePipeObj = nullptr;
+ if (!pobj || !drcFnPipeSyncIO) {
+  if (pobj) pobj->release();
+  return;
+ }
+ auto mem = IOBufferMemoryDescriptor::withCapacity(64, kIODirectionIn);
+ if (mem) {
+  mem->prepare(kIODirectionIn);
+  using SyncIOFn = IOReturn (*)(void *, IOMemoryDescriptor *, uint32_t, uint32_t &, uint32_t);
+  auto fn = reinterpret_cast<SyncIOFn>(drcFnPipeSyncIO);
+  for (int i = 0; i < 5; ++i) {
+   uint32_t xfer = 0;
+   __atomic_fetch_add(&drcPipeProbe[1], 1, __ATOMIC_RELAXED);
+   const IOReturn r = fn(pobj, mem, 64, xfer, 2000);
+   drcPipeProbe[2] = static_cast<uint32_t>(r);
+   drcPipeProbe[3] = xfer;
+   if (xfer > 0) {
+    uint32_t b[2] {};
+    mem->readBytes(0, b, xfer < 8 ? xfer : 8);
+    drcPipeProbe[6] = b[0];
+    drcPipeProbe[7] = b[1];
+    break;
+   }
+  }
+  mem->complete(kIODirectionIn);
+  mem->release();
+ }
+ pobj->release();
+}
+static IOReturn drcWrapUSBPipeIO(void *pipe, IOMemoryDescriptor *buf, uint32_t len, void *comp, uint32_t timeout) {
+ __atomic_fetch_add(&drcUSBPipe[2], 1, __ATOMIC_RELAXED);
+ const IOReturn r = FunctionCast(drcWrapUSBPipeIO, drcOrgUSBPipeIO)(pipe, buf, len, comp, timeout);
+ if (pipe) {
+  if (pipe == drcPipeIF0In) { __atomic_fetch_add(&drcUSBPipe[3], 1, __ATOMIC_RELAXED); drcUSBPipe[5] = static_cast<uint32_t>(r); }
+  else if (pipe == drcPipeIF2In) {
+   __atomic_fetch_add(&drcUSBPipe[4], 1, __ATOMIC_RELAXED);
+   drcUSBPipe[6] = static_cast<uint32_t>(r);
+   drcPipeProbe[4] = len;
+   drcPipeProbe[5] = timeout;
+  }
+  else if (pipe == drcPipeIF2Out) { __atomic_fetch_add(&drcUSBPipe[7], 1, __ATOMIC_RELAXED); }
+ }
+ return r;
+}
+static void drcProcessHIDKext(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ if (index == kextDRCHIDPair[0].loadIndex) {
+  KernelPatcher::RouteRequest r1("__ZN18IOUSBHostInterface13deviceRequestERN11StandardUSB13DeviceRequestEP18IOMemoryDescriptorRjj", drcWrapUSBDevReqMem, drcOrgUSBDevReqMem);
+  if (patcher.routeMultiple(index, &r1, 1, address, size)) drcHIDDiag[5] |= 1U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest r2("__ZN18IOUSBHostInterface13deviceRequestERN11StandardUSB13DeviceRequestEPvRjj", drcWrapUSBDevReqBuf, drcOrgUSBDevReqBuf);
+  if (patcher.routeMultiple(index, &r2, 1, address, size)) drcHIDDiag[5] |= 2U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest r3("__ZN18IOUSBHostInterface8copyPipeEh", drcWrapUSBCopyPipe, drcOrgUSBCopyPipe);
+  if (patcher.routeMultiple(index, &r3, 1, address, size)) drcUSBPipe[0] |= 1U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest r4("__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjP19IOUSBHostCompletionj", drcWrapUSBPipeIO, drcOrgUSBPipeIO);
+  if (patcher.routeMultiple(index, &r4, 1, address, size)) drcUSBPipe[0] |= 2U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest r5("__ZN18IOUSBHostInterface13deviceRequestERN11StandardUSB13DeviceRequestEP18IOMemoryDescriptorP19IOUSBHostCompletionj", drcWrapUSBDevReqAsyncMem, drcOrgUSBDevReqAsyncMem);
+  if (patcher.routeMultiple(index, &r5, 1, address, size)) drcUSBPipe[0] |= 4U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest r6("__ZN18IOUSBHostInterface13deviceRequestERN11StandardUSB13DeviceRequestEPvP19IOUSBHostCompletionj", drcWrapUSBDevReqAsyncBuf, drcOrgUSBDevReqAsyncBuf);
+  if (patcher.routeMultiple(index, &r6, 1, address, size)) drcUSBPipe[0] |= 8U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest d1("__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP19IOUSBHostCompletionj", drcWrapDevDevReqAsyncBuf, drcOrgDevDevReqAsyncBuf);
+  if (patcher.routeMultiple(index, &d1, 1, address, size)) drcPipeComp[6] |= 1U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest d2("__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEP18IOMemoryDescriptorP19IOUSBHostCompletionj", drcWrapDevDevReqAsyncMem, drcOrgDevDevReqAsyncMem);
+  if (patcher.routeMultiple(index, &d2, 1, address, size)) drcPipeComp[6] |= 2U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest d3("__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvRjj", drcWrapDevDevReqSyncBuf, drcOrgDevDevReqSyncBuf);
+  if (patcher.routeMultiple(index, &d3, 1, address, size)) drcPipeComp[6] |= 4U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest d4("__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEP18IOMemoryDescriptorRjj", drcWrapDevDevReqSyncMem, drcOrgDevDevReqSyncMem);
+  if (patcher.routeMultiple(index, &d4, 1, address, size)) drcPipeComp[6] |= 8U;
+  patcher.clearError();
+  drcFnUSBDevReset = patcher.solveSymbol(index, "__ZN15IOUSBHostDevice5resetEv", address, size);
+  patcher.clearError();
+  drcFnPipeGetState = patcher.solveSymbol(index, "__ZN16IOUSBHostIOSource8getStateEv", address, size);
+  patcher.clearError();
+  drcFnPipeClearStall = patcher.solveSymbol(index, "__ZN13IOUSBHostPipe10clearStallEb", address, size);
+  patcher.clearError();
+  drcFnPipeSyncIO = patcher.solveSymbol(index, "__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjRjj", address, size);
+  if (drcFnPipeSyncIO) drcPipeProbe[0] = 1;
+  patcher.clearError();
+  drcFnPortReset = patcher.solveSymbol(index, "__ZN16AppleUSBHostPort5resetENS_37AppleUSBHostPortTerminateDeviceReasonE", address, size);
+  patcher.clearError();
+ } else if (index == kextDRCHIDPair[1].loadIndex) {
+  KernelPatcher::RouteRequest va("__ZN15VoodooHDAEngine17clipOutputSamplesEPKvPvjjPK20_IOAudioStreamFormatP13IOAudioStream", drcWrapVHDAClipOut, drcOrgVHDAClipOut);
+  if (patcher.routeMultiple(index, &va, 1, address, size)) drcAudioDiag[0] |= 1U;
+  patcher.clearError();
+  KernelPatcher::RouteRequest vp("__ZN15VoodooHDADevice10probeCodecEP6_Codec", drcWrapVHDAProbeCodec, drcOrgVHDAProbeCodec);
+  if (patcher.routeMultiple(index, &vp, 1, address, size)) drcAudioDiag[0] |= 2U;
+  patcher.clearError();
+ }
+}
+static bool drcBLDiagSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcBLDiag, sizeof(drcBLDiag));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static void drcSetDSIBrightness(uintptr_t rawVal);
+static uint32_t drcHandleDisplayPower(IOService *fb, uint32_t state);
+static mach_vm_address_t drcHostFBEvent = 0;
+static uint32_t drcPowerDiag[8] {}; // [0]=calls, [1]=lastState, [2]=sleepCnt, [3]=wakeCnt, [4]=evOffRet, [5]=evOnRet, [6]=cur4284, [7]=userLvl
+static bool drcPowerDiagSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcPowerDiag, sizeof(drcPowerDiag));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static bool drcECDumpSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcECDump, sizeof(drcECDump));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static bool drcECStatsSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcECStats, sizeof(drcECStats));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+
+// ============================================================================
+// Stage 6N: Standalone CPU Power Telemetry & PL1/PL2 Control (DRCPowerControl)
+// Zero display-path touch; synchronous MSR 0x610 + MCHBAR 0x59A0 enforcement.
+// ============================================================================
+static inline uint64_t drcRdmsr(uint32_t msr) {
+ uint32_t lo = 0, hi = 0;
+ __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+ return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+static inline void drcWrmsr(uint32_t msr, uint64_t val) {
+ const uint32_t lo = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
+ const uint32_t hi = static_cast<uint32_t>(val >> 32);
+ __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
+}
+
+static int drcMchbarInitState = 0; // 0=uninit, 1=initing, 2=ready
+static IOMemoryMap *drcMchbarMap = nullptr;
+static volatile uint32_t *drcMchbar59A0 = nullptr;
+static uint64_t drcMchbarPhys = 0;
+static uint32_t drcTargetPL1 = 0; // 0 = Auto, else 4..35 W
+static uint32_t drcTargetPL2 = 0; // 0 = Auto, else PL1..40 W
+static uint64_t drcOrigMSR610 = 0;
+static uint64_t drcOrigMMIO59A0 = 0;
+static bool drcOrigPLCaptured = false;
+static uint32_t drcPLApplyCount = 0;
+static uint32_t drcPLSetCount = 0;
+static IOService *drcPowerNub = nullptr;
+
+static void drcEnsureMchbar() {
+ if (__atomic_load_n(&drcMchbarInitState, __ATOMIC_ACQUIRE) == 2) return;
+ int expected = 0;
+ if (!__atomic_compare_exchange_n(&drcMchbarInitState, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+  return;
+ uint64_t phys = 0;
+ if (auto matching = IOService::serviceMatching("IOPCIDevice")) {
+  if (auto iter = IOService::getMatchingServices(matching)) {
+   while (auto obj = iter->getNextObject()) {
+    if (auto pci = OSDynamicCast(IOPCIDevice, obj)) {
+     if (pci->getBusNumber() == 0 && pci->getDeviceNumber() == 0 && pci->getFunctionNumber() == 0) {
+      const uint32_t lo = pci->configRead32(0x48);
+      const uint32_t hi = pci->configRead32(0x4C);
+      if (lo & 1U) {
+       phys = (static_cast<uint64_t>(hi) << 32) | (static_cast<uint64_t>(lo) & ~0x7FFFULL);
+      }
+      break;
+     }
+    }
+   }
+   iter->release();
+  }
+  matching->release();
+ }
+ if (phys == 0 || phys < 0x10000000ULL) phys = 0xFED10000ULL;
+ drcMchbarPhys = phys;
+ if (auto md = IOMemoryDescriptor::withPhysicalAddress(
+     static_cast<IOPhysicalAddress>(phys + 0x59A0ULL), 8, kIODirectionInOut)) {
+  if (auto mp = md->map(kIOMapInhibitCache)) {
+   drcMchbarMap = mp;
+   __atomic_store_n(&drcMchbar59A0, reinterpret_cast<volatile uint32_t *>(mp->getVirtualAddress()), __ATOMIC_RELEASE);
+  }
+  md->release();
+ }
+ __atomic_store_n(&drcMchbarInitState, 2, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t drcReadMMIO59A0() {
+ auto p = __atomic_load_n(&drcMchbar59A0, __ATOMIC_ACQUIRE);
+ if (!p) return 0;
+ const uint32_t lo = p[0];
+ const uint32_t hi = p[1];
+ return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
+static inline void drcWriteMMIO59A0(uint64_t val) {
+ auto p = __atomic_load_n(&drcMchbar59A0, __ATOMIC_ACQUIRE);
+ if (!p) return;
+ p[0] = static_cast<uint32_t>(val & 0xFFFFFFFFULL);
+ p[1] = static_cast<uint32_t>(val >> 32);
+}
+
+static uint64_t drcBuildPLReg(uint64_t cur, uint32_t pl1W, uint32_t pl2W, uint32_t pwrShift) {
+ const uint64_t raw1 = (static_cast<uint64_t>(pl1W) << pwrShift) & 0x7FFFULL;
+ const uint64_t raw2 = (static_cast<uint64_t>(pl2W) << pwrShift) & 0x7FFFULL;
+ uint64_t next = cur;
+ next &= ~(0x7FFFULL | (0x7FFFULL << 32) | (1ULL << 63));
+ next |= raw1 | (1ULL << 15) | (1ULL << 16);
+ next |= (raw2 << 32) | (1ULL << 47) | (1ULL << 48);
+ return next;
+}
+
+static void drcCaptureOrigPowerLimits() {
+ if (drcOrigPLCaptured) return;
+ drcEnsureMchbar();
+ drcOrigMSR610 = drcRdmsr(0x610) & ~(1ULL << 63);
+ drcOrigMMIO59A0 = drcReadMMIO59A0() & ~(1ULL << 63);
+ drcOrigPLCaptured = true;
+}
+
+static void drcRestoreOrigPowerLimits() {
+ if (!drcOrigPLCaptured) return;
+ drcEnsureMchbar();
+ const uint64_t curMsr = drcRdmsr(0x610);
+ if ((curMsr & (1ULL << 63)) == 0 && drcOrigMSR610 != 0) {
+  drcWrmsr(0x610, drcOrigMSR610 & ~(1ULL << 63));
+  __atomic_fetch_add(&drcPLApplyCount, 1, __ATOMIC_RELAXED);
+ }
+ const uint64_t curMmio = drcReadMMIO59A0();
+ if ((curMmio & (1ULL << 63)) == 0 && drcOrigMMIO59A0 != 0) {
+  drcWriteMMIO59A0(drcOrigMMIO59A0 & ~(1ULL << 63));
+ }
+}
+
+static void drcApplyPowerLimits(bool forceWrite) {
+ const uint32_t pl1 = __atomic_load_n(&drcTargetPL1, __ATOMIC_ACQUIRE);
+ const uint32_t pl2 = __atomic_load_n(&drcTargetPL2, __ATOMIC_ACQUIRE);
+ if (pl1 < 4 || pl1 > 35) return;
+ const uint32_t eff2 = (pl2 >= pl1 && pl2 <= 40) ? pl2 : pl1;
+ drcEnsureMchbar();
+ const uint64_t msr606 = drcRdmsr(0x606);
+ uint32_t pwrShift = static_cast<uint32_t>(msr606 & 0xFULL);
+ if (pwrShift > 8) pwrShift = 3;
+
+ const uint64_t curMsr = drcRdmsr(0x610);
+ if ((curMsr & (1ULL << 63)) == 0) {
+  const uint64_t nextMsr = drcBuildPLReg(curMsr, pl1, eff2, pwrShift);
+  if (forceWrite || nextMsr != curMsr) {
+   drcWrmsr(0x610, nextMsr);
+   __atomic_fetch_add(&drcPLApplyCount, 1, __ATOMIC_RELAXED);
+  }
+ }
+ if (__atomic_load_n(&drcMchbar59A0, __ATOMIC_ACQUIRE) != nullptr) {
+  const uint64_t curMmio = drcReadMMIO59A0();
+  if ((curMmio & (1ULL << 63)) == 0) {
+   const uint64_t nextMmio = drcBuildPLReg(curMmio, pl1, eff2, pwrShift);
+   if (forceWrite || nextMmio != curMmio) {
+    drcWriteMMIO59A0(nextMmio);
+   }
+  }
+ }
+}
+
+static bool drcPowerTelemetrySerialize(void *, void *, OSSerialize *s) {
+ drcEnsureMchbar();
+ const uint64_t msr606 = drcRdmsr(0x606);
+ const uint64_t msr610 = drcRdmsr(0x610);
+ const uint64_t mmio59 = drcReadMMIO59A0();
+ const uint64_t msr611 = drcRdmsr(0x611);
+ const uint64_t msr1A2 = drcRdmsr(0x1A2);
+ uint32_t tjMax = static_cast<uint32_t>((msr1A2 >> 16) & 0xFFU);
+ if (tjMax < 60 || tjMax > 125) tjMax = 100;
+ const uint64_t msr1B1 = drcRdmsr(0x1B1);
+ uint32_t readout = static_cast<uint32_t>((msr1B1 >> 16) & 0x7FU);
+ if (readout == 0) {
+  const uint64_t msr19C = drcRdmsr(0x19C);
+  readout = static_cast<uint32_t>((msr19C >> 16) & 0x7FU);
+ }
+ const uint32_t tempC = (tjMax > readout) ? (tjMax - readout) : 0;
+ uint64_t abst = 0, ns = 0;
+ clock_get_uptime(&abst);
+ absolutetime_to_nanoseconds(abst, &ns);
+
+ uint32_t out[16] {};
+ out[0]  = static_cast<uint32_t>(msr606 & 0xFFFFFFFFULL);
+ out[1]  = static_cast<uint32_t>(msr610 & 0xFFFFFFFFULL);
+ out[2]  = static_cast<uint32_t>(msr610 >> 32);
+ out[3]  = static_cast<uint32_t>(mmio59 & 0xFFFFFFFFULL);
+ out[4]  = static_cast<uint32_t>(mmio59 >> 32);
+ out[5]  = static_cast<uint32_t>(msr611 & 0xFFFFFFFFULL);
+ out[6]  = tempC;
+ out[7]  = tjMax;
+ out[8]  = __atomic_load_n(&drcTargetPL1, __ATOMIC_ACQUIRE);
+ out[9]  = __atomic_load_n(&drcTargetPL2, __ATOMIC_ACQUIRE);
+ out[10] = __atomic_load_n(&drcPLApplyCount, __ATOMIC_RELAXED);
+ out[11] = static_cast<uint32_t>(drcMchbarPhys & 0xFFFFFFFFULL);
+ out[12] = static_cast<uint32_t>(ns & 0xFFFFFFFFULL);
+ out[13] = static_cast<uint32_t>(ns >> 32);
+ out[14] = __atomic_load_n(&drcPLSetCount, __ATOMIC_RELAXED);
+ out[15] = drcECStats[2];
+
+ auto d = OSData::withBytes(out, sizeof(out));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+
+class DRCPowerControl : public IOService {
+ OSDeclareDefaultStructors(DRCPowerControl)
+public:
+ IOReturn setProperties(OSObject *properties) override {
+  auto dict = OSDynamicCast(OSDictionary, properties);
+  if (!dict) return kIOReturnBadArgument;
+  auto n1 = OSDynamicCast(OSNumber, dict->getObject("PL1"));
+  if (!n1) return kIOReturnBadArgument;
+  uint32_t pl1 = n1->unsigned32BitValue();
+  if (pl1 == 0) {
+   __atomic_store_n(&drcTargetPL1, 0U, __ATOMIC_RELEASE);
+   __atomic_store_n(&drcTargetPL2, 0U, __ATOMIC_RELEASE);
+   drcRestoreOrigPowerLimits();
+   setProperty("TargetPL1", 0ULL, 32);
+   setProperty("TargetPL2", 0ULL, 32);
+   __atomic_fetch_add(&drcPLSetCount, 1, __ATOMIC_RELAXED);
+   return kIOReturnSuccess;
+  }
+  if (pl1 < 4) pl1 = 4;
+  if (pl1 > 35) pl1 = 35;
+  uint32_t pl2 = pl1;
+  if (auto n2 = OSDynamicCast(OSNumber, dict->getObject("PL2"))) {
+   pl2 = n2->unsigned32BitValue();
+  }
+  if (pl2 < pl1) pl2 = pl1;
+  if (pl2 > 40) pl2 = 40;
+  drcCaptureOrigPowerLimits();
+  __atomic_store_n(&drcTargetPL2, pl2, __ATOMIC_RELEASE);
+  __atomic_store_n(&drcTargetPL1, pl1, __ATOMIC_RELEASE);
+  drcApplyPowerLimits(true);
+  setProperty("TargetPL1", static_cast<unsigned long long>(pl1), 32);
+  setProperty("TargetPL2", static_cast<unsigned long long>(pl2), 32);
+  __atomic_fetch_add(&drcPLSetCount, 1, __ATOMIC_RELAXED);
+  return kIOReturnSuccess;
+ }
+};
+OSDefineMetaClassAndStructors(DRCPowerControl, IOService)
+
+static void drcECWatchdogTick(thread_call_param_t, thread_call_param_t) {
+ if (!drcECDevice) {
+  auto matching = IOService::nameMatching("PNP0C09");
+  if (matching) {
+   auto iter = IOService::getMatchingServices(matching);
+   matching->release();
+   if (iter) {
+    while (auto obj = iter->getNextObject()) {
+     if (auto acpi = static_cast<IOACPIPlatformDevice *>(obj->metaCast("IOACPIPlatformDevice"))) {
+      acpi->retain();
+      drcECDevice = acpi;
+      drcECStats[3] = 1;
+      break;
+     }
+    }
+    iter->release();
+   }
+  }
+ }
+ if (drcECDevice) {
+  IOACPIAddress addr {};
+  addr.addr64 = 0x45;
+  const IOReturn r = drcECDevice->writeAddressSpace(
+   0x01ULL, kIOACPIAddressSpaceIDEmbeddedController, addr, 8, 0, 0);
+  __atomic_fetch_add(&drcECStats[0], 1, __ATOMIC_RELAXED);
+  drcECStats[1] = static_cast<uint32_t>(r);
+  UInt64 val = 0;
+  if (drcECDevice->readAddressSpace(&val, kIOACPIAddressSpaceIDEmbeddedController, addr, 8, 0, 0) == kIOReturnSuccess) {
+   drcECStats[2] = static_cast<uint32_t>(val);
+  }
+  if (!drcECDumpDone) {
+   drcECDumpDone = true;
+   for (uint32_t off = 0; off < 128; ++off) {
+    IOACPIAddress ea {};
+    ea.addr64 = off;
+    UInt64 ev = 0;
+    if (drcECDevice->readAddressSpace(&ev, kIOACPIAddressSpaceIDEmbeddedController, ea, 8, 0, 0) == kIOReturnSuccess)
+     drcECDump[off] = static_cast<uint8_t>(ev & 0xFFU);
+   }
+  }
+ }
+ // Stage 6N: enforce user-selected PL1/PL2 on MSR 0x610 + MCHBAR 0x59A0 (no-op when Auto=0)
+ drcEnsureMchbar();
+ if (__atomic_load_n(&drcTargetPL1, __ATOMIC_ACQUIRE) >= 4) {
+  drcApplyPowerLimits(false);
+ }
+ // Publish DRCPowerControl nub once IOPlatformExpert is live
+ if (!drcPowerNub) {
+  if (auto plat = IOService::getPlatform()) {
+   if (auto pnub = new DRCPowerControl) {
+    if (pnub->init()) {
+     pnub->setName("DRCPowerControl");
+     pnub->setProperty("TargetPL1", 0ULL, 32);
+     pnub->setProperty("TargetPL2", 0ULL, 32);
+     if (auto pt = OSSerializer::forTarget(nullptr, drcPowerTelemetrySerialize)) {
+      pnub->setProperty("DRCPowerTelemetry", pt);
+      pt->release();
+     }
+     if (pnub->attach(plat)) {
+      pnub->registerService();
+      drcPowerNub = pnub;
+     } else {
+      pnub->release();
+     }
+    } else {
+     pnub->release();
+    }
+   }
+  }
+ }
+ if (drcECTimer) {
+  uint64_t deadline = 0;
+  clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+  thread_call_enter_delayed(drcECTimer, deadline);
+ }
+}
+static uint32_t drcStage2Trace[16] {};
+static mach_vm_address_t drcOrgProbeBootPipe = 0;
+static mach_vm_address_t drcOrgUpdateCache = 0;
+static mach_vm_address_t drcOrgGetCRTC = 0;
+static mach_vm_address_t drcOrgGetOnlineInfo = 0;
+static mach_vm_address_t drcOrgSetStream = 0;
+static mach_vm_address_t drcOrgEnableClocks = 0;
+static mach_vm_address_t drcOrgSetDisplayMode = 0;
+static mach_vm_address_t drcOrgGetCurrentMode = 0;
+static mach_vm_address_t drcOrgSetAttr = 0;
+static mach_vm_address_t drcOrgSetConnAttr = 0;
+static mach_vm_address_t drcOrgSetFBPower = 0;
+static mach_vm_address_t drcOrgSetDetailedTimings = 0;
+static mach_vm_address_t drcOrgValidateMode = 0;
+static mach_vm_address_t drcOrgGetModes = 0;
+static mach_vm_address_t drcOrgGetModeCount = 0;
+static mach_vm_address_t drcOrgGetModeInfo = 0;
+static mach_vm_address_t drcOrgPerformFlip = 0;
+static mach_vm_address_t drcOrgValidateTx = 0;
+static mach_vm_address_t drcOrgIGValidate = 0;
+static mach_vm_address_t drcOrgIGSubmit = 0;
+static mach_vm_address_t drcOrgIGPerform = 0;
+static mach_vm_address_t drcOrgHwSetMode = 0;
+static mach_vm_address_t drcOrgSetCursorState = 0;
+static mach_vm_address_t drcOrgSetCursorImage = 0;
+static uint32_t drcFlipDiag[24] {};
+static uint32_t drcIGPipeDiag[16] {};
+static bool drcFlipDiagSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcFlipDiag, sizeof(drcFlipDiag));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static bool drcIGPipeDiagSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcIGPipeDiag, sizeof(drcIGPipeDiag));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static uint32_t drcWrapValidateTx(IOService *fb, void *tx, uint64_t options) {
+ const auto r = FunctionCast(drcWrapValidateTx, drcOrgValidateTx)(fb, tx, options);
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  __atomic_fetch_add(&drcFlipDiag[16], 1, __ATOMIC_RELAXED);
+  drcFlipDiag[17] = r;
+  drcFlipDiag[18] = Display13FBMemory::field<uint32_t>(fb, 0x4004);
+  drcFlipDiag[19] = Display13FBMemory::field<uint32_t>(fb, 0x4330);
+ }
+ return r;
+}
+static uint32_t drcWrapIGValidate(OSObject *pipe, void *tx) {
+ const auto r = FunctionCast(drcWrapIGValidate, drcOrgIGValidate)(pipe, tx);
+ if (drcDsiLive && pipe && pipe->getMetaClass()->getClassSize() >= 0x1340) {
+  __atomic_fetch_add(&drcIGPipeDiag[0], 1, __ATOMIC_RELAXED);
+  drcIGPipeDiag[1] = r;
+  drcIGPipeDiag[2] = Display13FBMemory::field<uintptr_t>(pipe, 0x1298) != 0 ? 1U : 0U;
+  drcIGPipeDiag[3] = Display13FBMemory::field<uintptr_t>(pipe, 0x12A0) != 0 ? 1U : 0U;
+  drcIGPipeDiag[4] = Display13FBMemory::field<uint32_t>(pipe, 0x1334);
+  drcIGPipeDiag[5] = Display13FBMemory::field<uint8_t>(pipe, 0x133A);
+  drcIGPipeDiag[10] = Display13FBMemory::field<uint32_t>(pipe, 0x390);
+ }
+ return r;
+}
+static uint32_t drcWrapIGSubmit(OSObject *pipe, void *tx) {
+ const auto r = FunctionCast(drcWrapIGSubmit, drcOrgIGSubmit)(pipe, tx);
+ if (drcDsiLive && pipe && pipe->getMetaClass()->getClassSize() >= 0x1340) {
+  __atomic_fetch_add(&drcIGPipeDiag[6], 1, __ATOMIC_RELAXED);
+  drcIGPipeDiag[7] = r;
+  drcIGPipeDiag[11] = Display13FBMemory::field<uint32_t>(pipe, 0x390);
+ }
+ return r;
+}
+static uint32_t drcWrapIGPerform(OSObject *pipe, void *tx) {
+ const auto r = FunctionCast(drcWrapIGPerform, drcOrgIGPerform)(pipe, tx);
+ if (drcDsiLive && pipe && pipe->getMetaClass()->getClassSize() >= 0x1340) {
+  __atomic_fetch_add(&drcIGPipeDiag[8], 1, __ATOMIC_RELAXED);
+  drcIGPipeDiag[9] = r;
+  drcIGPipeDiag[12] = Display13FBMemory::field<uint32_t>(pipe, 0x390);
+ }
+ return r;
+}
+static void drcKickDSIFrame();
+static uint32_t drcWrapPerformFlip(IOService *fb, void *tx, uint64_t options, void *params) {
+ const auto r = FunctionCast(drcWrapPerformFlip, drcOrgPerformFlip)(fb, tx, options, params);
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  __atomic_fetch_add(&drcFlipDiag[0], 1, __ATOMIC_RELAXED);
+  drcFlipDiag[1] = r;
+  drcFlipDiag[2] = Display13FBMemory::field<uint8_t>(fb, 0x1E0);
+  drcFlipDiag[3] = Display13FBMemory::field<uint8_t>(fb, 0x1E7);
+  drcFlipDiag[4] = Display13FBMemory::field<uint8_t>(fb, 0x44DE);
+  drcFlipDiag[5] = Display13FBMemory::field<uint32_t>(fb, 0x4200);
+  drcFlipDiag[6] = Display13FBMemory::field<uint32_t>(fb, 0x4284);
+  drcFlipDiag[7] = Display13FBMemory::field<uint32_t>(fb, 0x4338);
+  drcFlipDiag[8] = Display13FBMemory::field<uintptr_t>(fb, 0x4340) != 0 ? 1U : 0U;
+  drcFlipDiag[9] = Display13FBMemory::field<uintptr_t>(fb, 0x4348) != 0 ? 1U : 0U;
+  auto path = Display13FBMemory::singlePath<OSObject *>(fb);
+  drcFlipDiag[10] = path != nullptr ? 1U : 0U;
+  drcFlipDiag[11] = Display13FBMemory::field<uint32_t>(fb, 0x4000);
+  drcFlipDiag[12] = Display13FBMemory::field<uint32_t>(fb, 0x4008);
+  drcFlipDiag[13] = Display13FBMemory::field<uint32_t>(fb, 0x4250);
+  drcFlipDiag[14] = Display13FBMemory::field<uint32_t>(fb, 0x4254);
+  drcFlipDiag[20] = Display13FBMemory::field<uint32_t>(fb, 0x4004);
+  drcFlipDiag[21] = Display13FBMemory::field<uint32_t>(fb, 0x4330);
+  drcFlipDiag[22] = Display13FBMemory::field<uint32_t>(fb, 0x4334);
+  drcFlipDiag[23] = params ? *reinterpret_cast<uint32_t *>(params) : 0xDEAD0000U;
+  if (r == 0) drcKickDSIFrame();
+ }
+ return r;
+}
+static uint32_t drcWrapSetCursorState(IOService *fb, int32_t x, int32_t y, bool visible) {
+ const auto r = FunctionCast(drcWrapSetCursorState, drcOrgSetCursorState)(fb, x, y, visible);
+ if (drcDsiLive && r == 0 && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  drcKickDSIFrame();
+ }
+ return r;
+}
+static uint32_t drcWrapSetCursorImage(IOService *fb, void *img) {
+ const auto r = FunctionCast(drcWrapSetCursorImage, drcOrgSetCursorImage)(fb, img);
+ if (drcDsiLive && r == 0 && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  drcKickDSIFrame();
+ }
+ return r;
+}
+static mach_vm_address_t drcFnComputeGeo = 0;
+static mach_vm_address_t drcFnAllocLogical = 0;
+static mach_vm_address_t drcFnSetupTx = 0;
+static mach_vm_address_t drcFnSetTxCaps = 0;
+static OSArray *drcFixedArray = nullptr;
+static OSData *drcFixedData = nullptr;
+static int32_t drcClientMode = 0x10000;
+static constexpr XELP::DSI::Mode drcPanelMode {
+ 291594, 2560, 282, 202, 40, 1600, 110, 15, 15, 271, 170, true, false
+};
+static XELP::DSI::AppleAdapter::Timing drcMakeFixedTiming(uint32_t modeId) {
+ XELP::DSI::AppleAdapter::Timing t {};
+ t.reservedA[0] = modeId;
+ t.pixelClock = 291594000ULL;
+ t.minPixelClock = 291594000ULL;
+ t.maxPixelClock = 291594000ULL;
+ t.horizontalActive = 2560; t.horizontalBlanking = 282;
+ t.horizontalSyncOffset = 202; t.horizontalSyncWidth = 40;
+ t.verticalActive = 1600; t.verticalBlanking = 110;
+ t.verticalSyncOffset = 15; t.verticalSyncWidth = 15;
+ t.numLinks = 1;
+ t.bitsPerColorComponent = 8;
+ return t;
+}
+static bool drcEnsureFixedMode(IOService *fb) {
+ if (!fb || fb->getMetaClass()->getClassSize() < 0x4B90) return false;
+ if (!drcFixedArray) {
+  auto t = drcMakeFixedTiming(0x10000);
+  drcFixedData = OSData::withBytes(&t, sizeof(t));
+  drcFixedArray = OSArray::withCapacity(1);
+  if (!drcFixedData || !drcFixedArray || !drcFixedArray->setObject(drcFixedData)) {
+   OSSafeReleaseNULL(drcFixedData);
+   OSSafeReleaseNULL(drcFixedArray);
+   return false;
+  }
+ }
+ if (Display13FBMemory::field<OSArray *>(fb, 0x4260) != drcFixedArray && drcOrgSetDetailedTimings) {
+  reinterpret_cast<uint32_t (*)(IOService *, OSArray *)>(drcOrgSetDetailedTimings)(fb, drcFixedArray);
+ }
+ return Display13FBMemory::field<OSArray *>(fb, 0x4260) != nullptr;
+}
+static uint32_t drcWrapSetDetailedTimings(IOService *fb, OSArray *array) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  drcEnsureFixedMode(fb);
+  if (array) {
+   for (unsigned i = 0; i < array->getCount(); ++i) {
+    auto bytes = OSDynamicCast(OSData, array->getObject(i));
+    if (bytes && bytes->getLength() == sizeof(XELP::DSI::AppleAdapter::Timing)) {
+     auto t = static_cast<const XELP::DSI::AppleAdapter::Timing *>(bytes->getBytesNoCopy());
+     if (t->horizontalActive == 2560 && t->verticalActive == 1600 &&
+         t->reservedA[0] >= 0x80000000U && t->reservedA[0] != UINT32_MAX) {
+      drcClientMode = static_cast<int32_t>(t->reservedA[0]);
+      break;
+     }
+    }
+   }
+  }
+  return kIOReturnSuccess;
+ }
+ return FunctionCast(drcWrapSetDetailedTimings, drcOrgSetDetailedTimings)(fb, array);
+}
+static uint32_t drcWrapValidateMode(IOService *fb, int32_t mode, const void **desc, const void **timing) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  drcEnsureFixedMode(fb);
+  return FunctionCast(drcWrapValidateMode, drcOrgValidateMode)(fb, 0x10000, desc, timing);
+ }
+ return FunctionCast(drcWrapValidateMode, drcOrgValidateMode)(fb, mode, desc, timing);
+}
+static uint32_t drcWrapGetModes(IOService *fb, int32_t *modes) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  drcEnsureFixedMode(fb);
+  if (!modes) return kIOReturnBadArgument;
+  *modes = drcClientMode;
+  return kIOReturnSuccess;
+ }
+ return FunctionCast(drcWrapGetModes, drcOrgGetModes)(fb, modes);
+}
+static uint32_t drcWrapGetModeCount(IOService *fb) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  drcEnsureFixedMode(fb);
+  return 1;
+ }
+ return FunctionCast(drcWrapGetModeCount, drcOrgGetModeCount)(fb);
+}
+static uint32_t drcWrapGetModeInfo(IOService *fb, int32_t mode, void *raw) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  drcEnsureFixedMode(fb);
+  if (!raw) return kIOReturnBadArgument;
+  const auto r = FunctionCast(drcWrapGetModeInfo, drcOrgGetModeInfo)(fb, 0x10000, raw);
+  if (!r) {
+   XELP::DSI::AppleAdapter::annotateMode(drcPanelMode,
+    *static_cast<XELP::DSI::AppleAdapter::ModeInformation *>(raw));
+  }
+  return r;
+ }
+ return FunctionCast(drcWrapGetModeInfo, drcOrgGetModeInfo)(fb, mode, raw);
+}
+static uint32_t drcWrapSetAttr(IOService *fb, uint32_t attribute, uintptr_t value) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  if (attribute == 0x626B7376 || attribute == 0x626B6C74)
+   return kIOReturnSuccess;
+  if (XELP::DSI::AppleAdapter::transportAttribute(attribute))
+   return kIOReturnUnsupported;
+ }
+ return FunctionCast(drcWrapSetAttr, drcOrgSetAttr)(fb, attribute, value);
+}
+static uint32_t drcWrapSetConnAttr(IOService *fb, int32_t connection, uint32_t attribute, uintptr_t value) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  if (attribute == 0x626B6C74) {
+   drcSetDSIBrightness(value);
+   return kIOReturnSuccess;
+  }
+  if ((attribute == 0x706F7772U || attribute == 0x70777273U) &&
+      __atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U) {
+   return drcHandleDisplayPower(fb, static_cast<uint32_t>(value));
+  }
+  if (attribute == 0x626B7376)
+   return kIOReturnSuccess;
+  if (XELP::DSI::AppleAdapter::transportConnectionAttribute(attribute))
+   return kIOReturnUnsupported;
+ }
+ return FunctionCast(drcWrapSetConnAttr, drcOrgSetConnAttr)(fb, connection, attribute, value);
+}
+static uint32_t drcWrapSetFBPower(IOService *fb, uint32_t state) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  if (__atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U) {
+   return drcHandleDisplayPower(fb, state);
+  }
+ }
+ return FunctionCast(drcWrapSetFBPower, drcOrgSetFBPower)(fb, state);
+}
+static void drcEnablePipeAIRQ();
+static void drcKickDSIFrame();
+static uint32_t drcWrapGetCurrentMode(IOService *fb, int32_t *mode, int32_t *depth) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  drcEnsureFixedMode(fb);
+  auto curDepth = Display13FBMemory::field<int32_t>(fb, 0x4254);
+  if (curDepth < 0 || curDepth > 1) curDepth = 0;
+  if (mode) *mode = drcClientMode;
+  if (depth) *depth = curDepth;
+  return kIOReturnSuccess;
+ }
+ return FunctionCast(drcWrapGetCurrentMode, drcOrgGetCurrentMode)(fb, mode, depth);
+}
+static uint32_t drcWrapHwSetMode(IOService *controller, IOService *fb, const void *timing) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  __atomic_fetch_add(&drcStage2Trace[13], 1, __ATOMIC_RELAXED);
+  auto path = Display13FBMemory::singlePath<OSObject *>(fb);
+  if (path && path->getMetaClass()->getClassSize() >= 0x3730) {
+   const uint64_t pclk = 291594000ULL;
+   memcpy(reinterpret_cast<uint8_t *>(path) + 0x118, &pclk, sizeof(pclk));
+  }
+  if (controller && controller->getMetaClass()->getClassSize() >= 0x1C20) {
+   *(reinterpret_cast<uint8_t *>(controller) + 0xE53) = 0;
+  }
+  auto b = reinterpret_cast<uint8_t *>(fb);
+  *(b + 0x1E0) = 1;
+  *(b + 0x1E7) = 1;
+  *(b + 0x44DE) = 1;
+  drcEnablePipeAIRQ();
+  drcKickDSIFrame();
+  return kIOReturnSuccess;
+ }
+ return FunctionCast(drcWrapHwSetMode, drcOrgHwSetMode)(controller, fb, timing);
+}
+static uint32_t drcWrapSetDisplayMode(IOService *fb, int32_t mode, int32_t depth) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  __atomic_fetch_add(&drcStage2Trace[15], 1, __ATOMIC_RELAXED);
+  drcEnsureFixedMode(fb);
+  const auto r = FunctionCast(drcWrapSetDisplayMode, drcOrgSetDisplayMode)(fb, mode, depth);
+  drcStage2Trace[14] = r;
+  return r;
+ }
+ return FunctionCast(drcWrapSetDisplayMode, drcOrgSetDisplayMode)(fb, mode, depth);
+}
+static uint32_t drcWrapEnableClocks(IOService *controller, void *port, void *otherPort, void *params) {
+ if (drcDsiLive && port) {
+  auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
+  if (cfg && cfg[0] == 0) {
+   __atomic_fetch_add(&drcStage2Trace[12], 1, __ATOMIC_RELAXED);
+   return kIOReturnSuccess;
+  }
+ }
+ return FunctionCast(drcWrapEnableClocks, drcOrgEnableClocks)(controller, port, otherPort, params);
+}
+static uint32_t drcWrapSetStream(IOService *controller, IOService *fb, OSObject *path, const void *timing) {
+ if (drcDsiLive && ((fb && fb->getMetaClass()->getClassSize() >= 0x4B90 && Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) ||
+     (path && path->getMetaClass()->getClassSize() >= 0x3730 && Display13FBMemory::field<uint32_t>(path, 0x3640) == 0))) {
+  __atomic_fetch_add(&drcStage2Trace[8], 1, __ATOMIC_RELAXED);
+  drcEnablePipeAIRQ();
+  return kIOReturnSuccess;
+ }
+ return FunctionCast(drcWrapSetStream, drcOrgSetStream)(controller, fb, path, timing);
+}
+static bool drcStage2TraceSerialize(void *, void *, OSSerialize *s) {
+ auto d = OSData::withBytes(drcStage2Trace, sizeof(drcStage2Trace));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static uint32_t drcWrapProbeBootPipe(IOService *controller, bool *builtin, uint32_t *ddi) {
+ __atomic_fetch_add(&drcStage2Trace[0], 1, __ATOMIC_RELAXED);
+ if (drcDsiLive) {
+  if (builtin) *builtin = true;
+  if (ddi) *ddi = 0;
+  drcStage2Trace[11] = 0;
+  return 0;
+ }
+ const uint32_t r = FunctionCast(drcWrapProbeBootPipe, drcOrgProbeBootPipe)(controller, builtin, ddi);
+ drcStage2Trace[11] = r;
+ return r;
+}
+static void drcPopulatePipeACache(OSObject *path) {
+ if (!path || path->getMetaClass()->getClassSize() < 0x3730) return;
+ auto put = [](void *obj, uint32_t off, uint32_t val) {
+  memcpy(static_cast<uint8_t *>(obj) + off, &val, 4);
+ };
+ // Full-pipe 2560x1600@60Hz timing (2842 total, 2560 active, 1710 total, 1600 active)
+ put(path, 0x138, 0x0B1909FFU); // HTOTAL
+ put(path, 0x13C, 0x00000000U); // HBLANK
+ put(path, 0x140, 0x0AF10AC9U); // HSYNC
+ put(path, 0x144, 0x06AD063FU); // VTOTAL
+ put(path, 0x148, 0x06AD063FU); // VBLANK
+ put(path, 0x14C, 0x065D064EU); // VSYNC
+ put(path, 0x150, 0x09FF063FU); // PIPE_SRCSZ_A (2560x1600)
+ put(path, 0x154, 0xC0000024U); // TRANS_CONF_DSI0
+ put(path, 0x158, 0x00000000U); // PIPE_MISC
+ put(path, 0x15C, 0x00000000U); // SHIFT
+ put(path, 0x170, 0x00000000U); // CURSOR
+ put(path, 0x18C, 0x00000000U); // CSC
+ auto plane = Display13FBMemory::field<OSObject *>(path, 0x32C8);
+ if (plane) {
+  put(plane, 0x100, 0x84000008U); // PLANE_CTL_1_A
+  put(plane, 0x104, 0x00000000U); // PLANE_COLOR_CTL
+  put(plane, 0x110, 0x00000000U); // PLANE_OFFSET
+  put(plane, 0x118, 0x000000A0U); // PLANE_STRIDE (160*64=10240)
+  put(plane, 0x11C, 0x063F09FFU); // PLANE_SIZE (2560x1600)
+  put(plane, 0x120, 0x00000000U); // PLANE_SURF
+ }
+}
+static void drcWrapUpdateCache(IOService *controller, IOService *fb, OSObject *path) {
+ if (drcDsiLive && path && path->getMetaClass()->getClassSize() >= 0x3730 &&
+     Display13FBMemory::field<uint32_t>(path, 0x3640) == 0) {
+  __atomic_fetch_add(&drcStage2Trace[1], 1, __ATOMIC_RELAXED);
+  drcPopulatePipeACache(path);
+  return;
+ }
+ FunctionCast(drcWrapUpdateCache, drcOrgUpdateCache)(controller, fb, path);
+}
+static void drcWrapGetCRTC(IOService *controller, IOService *fb, OSObject *path) {
+ if (drcDsiLive && path && path->getMetaClass()->getClassSize() >= 0x3730 &&
+     Display13FBMemory::field<uint32_t>(path, 0x3640) == 0) {
+  __atomic_fetch_add(&drcStage2Trace[2], 1, __ATOMIC_RELAXED);
+  drcPopulatePipeACache(path);
+  return;
+ }
+ FunctionCast(drcWrapGetCRTC, drcOrgGetCRTC)(controller, fb, path);
+}
+static uint32_t drcWrapGetOnlineInfo(IOService *fb, OSObject *path, uint8_t *online, uint8_t *edid) {
+ if (drcDsiLive && fb && fb->getMetaClass()->getClassSize() >= 0x4B90 &&
+     Display13FBMemory::field<uint32_t>(fb, 0x1DC) == 0) {
+  __atomic_fetch_add(&drcStage2Trace[3], 1, __ATOMIC_RELAXED);
+  if (path) __atomic_fetch_add(&drcStage2Trace[10], 1, __ATOMIC_RELAXED);
+  if (!online || !edid) return kIOReturnBadArgument;
+  drcEnsureFixedMode(fb);
+  uint8_t desc[128] {};
+  if (XELP::DSI::AppleAdapter::makePanelEDID(drcPanelMode, desc, 1)) {
+   *online = 1;
+   memcpy(edid, desc, sizeof(desc));
+   return kIOReturnSuccess;
+  }
+ }
+ return FunctionCast(drcWrapGetOnlineInfo, drcOrgGetOnlineInfo)(fb, path, online, edid);
+}
 static bool tglDPAltColdReady(void *controller);
 static TGLStartOrder::Trace tglStartOrder;
 static bool tglStartOrderSerialize(void *,void *,OSSerialize *serializer) {
@@ -3936,6 +5305,9 @@ void XE::init() {
     lilu.onKextLoadForce(&kextAppleIntelTGLCompat);
     lilu.onKextLoadForce(&kextIntelTGL);
     lilu.onKextLoadForce(&kextIntelTGLFb);
+    if (checkKernelArgument("-wex-drc-dsi")) {
+        lilu.onKextLoadForce(kextDRCHIDPair, arrsize(kextDRCHIDPair), drcProcessHIDKext, nullptr);
+    }
 }
 
 void XE::selectProfile(const XELP::Profile &profile) {
@@ -4621,6 +5993,137 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 						for (auto &reg : registers)
 							reg[1] = *reinterpret_cast<volatile uint32_t *>(base + reg[0]);
 						pci->setProperty("TGLBootPortRegisters", registers, sizeof(registers));
+						if (checkKernelArgument("-wex-drc-dsi") && mmio->getLength() >= 0xC825C) {
+							static const uint32_t drcRegs[] {
+								0x70008, 0x6001C, 0x70040, 0x70180, 0x70188, 0x7018C, 0x70190, 0x7019C, 0x701A4, 0x701AC, 0x7017C,
+								0x7B008, 0x7B808, 0x6B000, 0x6B00C, 0x6B030, 0x6B034, 0x6B0D4, 0x6B0D8, 0x6B400, 0x6B404,
+								0x6B800, 0x6B80C, 0x6B830, 0x6B834, 0x6B8D4, 0x6B8D8, 0x6BC00, 0x6BC04,
+								0x45400, 0x45404, 0x45450, 0x45454, 0x46000, 0x46010, 0x46014, 0x46070,
+								0xC8250, 0xC8254, 0xC8258
+							};
+							auto snap = static_cast<uint32_t *>(IOMalloc(sizeof(drcRegs) * 2));
+							if (snap) {
+								for (unsigned i = 0; i < arrsize(drcRegs); ++i) {
+									snap[2 * i] = drcRegs[i];
+									snap[2 * i + 1] = *reinterpret_cast<volatile uint32_t *>(base + drcRegs[i]);
+								}
+								pci->setProperty("DRCBootDSISnapshot", snap, sizeof(drcRegs) * 2);
+								IOFree(snap, sizeof(drcRegs) * 2);
+							}
+							const uint32_t transDsi0 = *reinterpret_cast<volatile uint32_t *>(base + 0x7B008);
+							const uint32_t pipeSrcA = *reinterpret_cast<volatile uint32_t *>(base + 0x6001C);
+							drcBootDDI = *reinterpret_cast<volatile uint32_t *>(base + 0x45454);
+							drcBootDPCLKA = *reinterpret_cast<volatile uint32_t *>(base + 0x164280);
+							drcDsiLive = ((transDsi0 & 0xC0000000U) == 0xC0000000U && pipeSrcA == 0x09FF063FU);
+							IORegistryEntry::getRegistryRoot()->setProperty("DRCDSILive", drcDsiLive);
+							if (auto tr = OSSerializer::forTarget(nullptr, drcStage2TraceSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCStage2Trace", tr);
+								tr->release();
+							}
+							if (auto fd = OSSerializer::forTarget(nullptr, drcFlipDiagSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCFlipDiag", fd);
+								fd->release();
+							}
+							if (auto igd = OSSerializer::forTarget(nullptr, drcIGPipeDiagSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCIGPipeDiag", igd);
+								igd->release();
+							}
+							if (auto ecs = OSSerializer::forTarget(nullptr, drcECStatsSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCECUnlock", ecs);
+								ecs->release();
+							}
+							if (auto pt = OSSerializer::forTarget(nullptr, drcPowerTelemetrySerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCPowerTelemetry", pt);
+								pt->release();
+							}
+							if (auto ecd = OSSerializer::forTarget(nullptr, drcECDumpSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCECDump", ecd);
+								ecd->release();
+							}
+							if (auto bld = OSSerializer::forTarget(nullptr, drcBLDiagSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCBacklightDiag", bld);
+								bld->release();
+							}
+							if (auto hidd = OSSerializer::forTarget(nullptr, drcHIDDiagSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCHIDFix", hidd);
+								hidd->release();
+							}
+							if (auto usbp = OSSerializer::forTarget(nullptr, drcUSBPipeSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCUSBPipe", usbp);
+								usbp->release();
+							}
+							if (auto pcomp = OSSerializer::forTarget(nullptr, drcPipeCompSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCPipeComp", pcomp);
+								pcomp->release();
+							}
+							if (auto urst = OSSerializer::forTarget(nullptr, drcUSBResetSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCUSBReset", urst);
+								urst->release();
+							}
+							if (auto cfgd = OSSerializer::forTarget(nullptr, drcCfgDescSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCUSBCfgDesc", cfgd);
+								cfgd->release();
+							}
+							if (auto pprb = OSSerializer::forTarget(nullptr, drcPipeProbeSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCPipeProbe", pprb);
+								pprb->release();
+							}
+							if (auto xhd = OSSerializer::forTarget(nullptr, drcXHCIDumpSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCXHCIDump", xhd);
+								xhd->release();
+							}
+							if (auto audd = OSSerializer::forTarget(nullptr, drcAudioDiagSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCAudioRemap", audd);
+								audd->release();
+							}
+							if (auto pwrd = OSSerializer::forTarget(nullptr, drcPowerDiagSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCPowerDiag", pwrd);
+								pwrd->release();
+							}
+							// Stage 4V: disable xHCI periodic dump timer (forensics complete)
+							(void)drcXHCIDumpTick;
+							// Stage 4T: disable automatic port reset timer (already captured full XHC20 enum)
+							(void)drcPortResetTick;
+							if (!drcECTimer && !checkKernelArgument("-wex-no-ec")) {
+								drcECTimer = thread_call_allocate(drcECWatchdogTick, nullptr);
+								if (drcECTimer) {
+									uint64_t deadline = 0;
+									clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+									thread_call_enter_delayed(drcECTimer, deadline);
+								}
+							}
+							// Stage 1C: 100% read-only live HPD + DSI MMIO serializer (uses retained tglTCBootstrap.base)
+							if (auto liveHpd = OSSerializer::forTarget(nullptr, drcLiveHPDSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCLiveHPD", liveHpd);
+								liveHpd->release();
+							}
+							if (auto liveIomr = OSSerializer::forTarget(nullptr, drcLiveIOMRSerialize)) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCLiveIOMR", liveIomr);
+								liveIomr->release();
+							}
+							if (auto live = OSSerializer::forTarget(nullptr, [](void *, void *, OSSerialize *s) -> bool {
+								extern uint32_t drcDSIWLog[130];
+								auto d = OSData::withBytes(drcDSIWLog, sizeof(drcDSIWLog));
+								if (!d) return false;
+								const bool ok = d->serialize(s);
+								d->release();
+								return ok;
+							})) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCDSIWriteLog", live);
+								live->release();
+							}
+							if (auto ew = OSSerializer::forTarget(nullptr, [](void *, void *, OSSerialize *s) -> bool {
+								extern uint32_t drcEarlyW[260];
+								auto d = OSData::withBytes(drcEarlyW, sizeof(drcEarlyW));
+								if (!d) return false;
+								const bool ok = d->serialize(s);
+								d->release();
+								return ok;
+							})) {
+								IORegistryEntry::getRegistryRoot()->setProperty("DRCEarlyWrites", ew);
+								ew->release();
+							}
+						}
 					}
 					mmio->release();
 				}
@@ -12000,6 +13503,16 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
 
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
+ if(checkKernelArgument("-wex-drc-dsi") && tglAcceleratorRequested) {
+  KernelPatcher::RouteRequest igRoutes[] {
+   {"__ZN18IGAccelDisplayPipe19validateTransactionEP30IOAccelDisplayPipeTransaction2", drcWrapIGValidate, drcOrgIGValidate},
+   {"__ZN18IGAccelDisplayPipe17submitTransactionEP30IOAccelDisplayPipeTransaction2", drcWrapIGSubmit, drcOrgIGSubmit},
+   {"__ZN18IGAccelDisplayPipe18performTransactionEP30IOAccelDisplayPipeTransaction2", drcWrapIGPerform, drcOrgIGPerform},
+  };
+  const bool igOk = patcher.routeMultiple(index, igRoutes, arrsize(igRoutes), address, size);
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCIGPipeRouted", igOk);
+  patcher.clearError();
+ }
  // Framebuffer-only mode must never enter the donor accelerator probe.
  // The bring-up payload omits this bundle; also reject it if already present.
  if (!tglAcceleratorRequested) {
@@ -14252,6 +15765,40 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
    tglHPDHookReady=hpdOK;
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGHPDObservationRouted", hpdOK);
 			patcher.clearError();
+			if (checkKernelArgument("-wex-drc-dsi")) {
+				drcFnComputeGeo = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer32computeTransformAndSetDimensionsEPK29IODetailedTimingInformationV2", address, size);
+				patcher.clearError();
+				drcFnAllocLogical = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer21allocateLogicalBufferEv", address, size);
+				patcher.clearError();
+				drcFnSetupTx = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer28setupInitialTransactionStateEj", address, size);
+				patcher.clearError();
+				drcFnSetTxCaps = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer18setTransactionCapsEv", address, size);
+				patcher.clearError();
+				KernelPatcher::RouteRequest drcRoutes[] {
+					{"__ZN31AppleIntelFramebufferController13probeBootPipeEPbPN17AppleIntelPortHAL3DDIE", drcWrapProbeBootPipe, drcOrgProbeBootPipe},
+					{"__ZN31AppleIntelFramebufferController16hwUpdateRegCacheEP21AppleIntelFramebufferP21AppleIntelDisplayPath", drcWrapUpdateCache, drcOrgUpdateCache},
+					{"__ZN31AppleIntelFramebufferController9hwGetCRTCEP21AppleIntelFramebufferP21AppleIntelDisplayPath", drcWrapGetCRTC, drcOrgGetCRTC},
+					{"__ZN21AppleIntelFramebuffer13getOnlineInfoEP21AppleIntelDisplayPathPhS2_", drcWrapGetOnlineInfo, drcOrgGetOnlineInfo},
+					{"__ZN31AppleIntelFramebufferController11hwSetStreamEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", drcWrapSetStream, drcOrgSetStream},
+					{"__ZN21AppleIntelFramebuffer18setDetailedTimingsEP7OSArray", drcWrapSetDetailedTimings, drcOrgSetDetailedTimings},
+					{"__ZN21AppleIntelFramebuffer19validateDisplayModeEiPPKNS_15ModeDescriptionEPPK29IODetailedTimingInformationV2", drcWrapValidateMode, drcOrgValidateMode},
+					{"__ZN21AppleIntelFramebuffer15getDisplayModesEPi", drcWrapGetModes, drcOrgGetModes},
+					{"__ZN21AppleIntelFramebuffer19getDisplayModeCountEv", drcWrapGetModeCount, drcOrgGetModeCount},
+					{"__ZN21AppleIntelFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation", drcWrapGetModeInfo, drcOrgGetModeInfo},
+					{"__ZN21AppleIntelFramebuffer14setDisplayModeEii", drcWrapSetDisplayMode, drcOrgSetDisplayMode},
+					{"__ZN21AppleIntelFramebuffer21getCurrentDisplayModeEPiS0_", drcWrapGetCurrentMode, drcOrgGetCurrentMode},
+					{"__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm", drcWrapSetConnAttr, drcOrgSetConnAttr},
+					{"__ZN21AppleIntelFramebuffer24setFramebufferPowerStateEj", drcWrapSetFBPower, drcOrgSetFBPower},
+					{"__ZN21AppleIntelFramebuffer22PerformFlipTransactionEP30IOAccelDisplayPipeTransaction2yP21FlipTransactionParams", drcWrapPerformFlip, drcOrgPerformFlip},
+					{"__ZN21AppleIntelFramebuffer19ValidateTransactionEP30IOAccelDisplayPipeTransaction2y", drcWrapValidateTx, drcOrgValidateTx},
+					{"__ZN31AppleIntelFramebufferController9hwSetModeEP21AppleIntelFramebufferPK29IODetailedTimingInformationV2", drcWrapHwSetMode, drcOrgHwSetMode},
+					{"__ZN21AppleIntelFramebuffer14setCursorStateEiib", drcWrapSetCursorState, drcOrgSetCursorState},
+					{"__ZN21AppleIntelFramebuffer14setCursorImageEPv", drcWrapSetCursorImage, drcOrgSetCursorImage},
+				};
+				const bool drcOk = patcher.routeMultiple(index, drcRoutes, arrsize(drcRoutes), address, size);
+				IORegistryEntry::getRegistryRoot()->setProperty("DRCStage2Routed", drcOk);
+				patcher.clearError();
+			}
 			KernelPatcher::RouteRequest laneRequest("__ZN17AppleIntelPortHAL26getDklPhyLaneConfigBitMaskEv",
 				wrapTGLLaneMask, orgTGLLaneMask);
 			const bool laneOK = patcher.routeMultiple(index, &laneRequest, 1, address, size);
@@ -17588,6 +19135,12 @@ bool XE::wrapTGLHDCP2Init(void *hdcp, void *path) {
 
 
 uint32_t XE::wrapTGLHPDState(void *port) {
+	if (drcDsiLive && port) {
+		auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
+		if (cfg && cfg[0] == 0) {
+			__atomic_fetch_add(&drcStage2Trace[5], 1, __ATOMIC_RELAXED);
+		}
+	}
 	auto caller = __builtin_return_address(0);
 	tglConnectionRecord(port, 1, false, 0, 0, caller);
 	const auto result = FunctionCast(wrapTGLHPDState, callbackXE->orgTGLHPDState)(port);
@@ -17635,6 +19188,9 @@ uint32_t XE::wrapTGLSetPortMode(void *port, uint32_t mode) {
  auto traceBytes=static_cast<uint8_t *>(port);
  auto traceConfig=*reinterpret_cast<uint32_t **>(traceBytes+0x548);
  const auto traceDDI=traceConfig ? traceConfig[0] : 9;
+ if (drcDsiLive && traceDDI == 0) {
+  __atomic_fetch_add(&drcStage2Trace[7], 1, __ATOMIC_RELAXED);
+ }
  // All native TC mode writers share FIA ownership words, including ports
  // not admitted to our PHY backend. Serialize the whole native transaction
  // and software-result check; locking only our later readback loses updates.
@@ -17830,6 +19386,245 @@ struct TGLTCBootstrapState {
  volatile uint8_t *base {};uint32_t stage {};uint64_t record[16] {};
 };
 static TGLTCBootstrapState tglTCBootstrap;
+static volatile uint32_t drcWantCurCtl = 0;
+static void drcEnablePipeAIRQ() {
+ auto b = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+ if (!b) return;
+ // Stage 6K: NEVER allocate Cursor A DBUF (0x7017C = 0..39) until PLANE_SURFLIVE_1A (0x701AC) != 0,
+ // proving hardware Plane 1A has latched macOS's 0x03FF0028 (40..1023) and released UEFI's blocks 0..681!
+ if (*reinterpret_cast<volatile uint32_t *>(b + 0x701AC) != 0U &&
+     *reinterpret_cast<volatile uint32_t *>(b + 0x7017C) == 0U &&
+     (*reinterpret_cast<volatile uint32_t *>(b + 0x7027C) & 0xFFFU) >= 0x28U) {
+  *reinterpret_cast<volatile uint32_t *>(b + 0x7017C) = 0x00270000U;
+  *reinterpret_cast<volatile uint32_t *>(b + 0x70084) = *reinterpret_cast<volatile uint32_t *>(b + 0x70084);
+  asm volatile("mfence" ::: "memory");
+ }
+ // Clear pending & enable Pipe A VBlank (bit 0), Scanline (bit 2), Plane 1 Flip Done (bit 3)
+ *reinterpret_cast<volatile uint32_t *>(b + 0x44408) = 0x0000000DU;
+ const uint32_t imr = *reinterpret_cast<volatile uint32_t *>(b + 0x44404);
+ *reinterpret_cast<volatile uint32_t *>(b + 0x44404) = imr & ~0x0000000DU;
+ const uint32_t ier = *reinterpret_cast<volatile uint32_t *>(b + 0x4440C);
+ *reinterpret_cast<volatile uint32_t *>(b + 0x4440C) = ier | 0x0000000DU;
+ // Also enable North DE_HPD_IER (0x44478) for Type-C DP-Alt hotplug (TC1..TC4 + TBT1..TBT4)
+ *reinterpret_cast<volatile uint32_t *>(b + 0x44478) = 0x000F000FU;
+}
+static volatile uint32_t drcDsiHwLock = 0;
+static uint32_t drcLastLevel12 = 0xFFFFFFFFU;
+static uint32_t drcUserLevel12 = 0x0600U;
+static volatile uint32_t drcDisplaySleeping = 0;
+static volatile uint32_t drcPowerOffNotified = 0;
+static volatile uint32_t drcPowerBusy = 0;
+static inline bool drcDsiTryLock() {
+ return __atomic_exchange_n(&drcDsiHwLock, 1U, __ATOMIC_ACQUIRE) == 0U;
+}
+static inline bool drcDsiLock() {
+ for (int i = 0; i < 4000; ++i) {
+  if (drcDsiTryLock()) return true;
+  IODelay(2);
+ }
+ return false;
+}
+static inline void drcDsiUnlock() {
+ __atomic_store_n(&drcDsiHwLock, 0U, __ATOMIC_RELEASE);
+}
+static bool drcSendDSILevel12(uint32_t level12, int maxWaitLoops = 1250) {
+ auto b = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+ if (!b) return false;
+ if (!drcDsiLock()) return false;
+ // Stage 6I: Wait up to 25-40ms (>1-2 full 60Hz frames) for BOTH DSI0 & DSI1 HS transfers to go completely idle.
+ // NEVER inject LP DCS commands into an active dual-link HS frame (hardware deadlock at DSL=0x24 / 0xA0000001)!
+ bool idle = false;
+ for (int i = 0; i < maxWaitLoops; ++i) {
+  const uint32_t frm = *reinterpret_cast<volatile uint32_t *>(b + 0x6B034) |
+                       *reinterpret_cast<volatile uint32_t *>(b + 0x6B834);
+  if ((frm & 0x80000001U) == 0U) { idle = true; break; }
+  IODelay(20);
+ }
+ if (!idle) {
+  drcDsiUnlock();
+  return false;
+ }
+ bool creditsOk = false;
+ for (int i = 0; i < 100; ++i) {
+  const uint32_t c0 = *reinterpret_cast<volatile uint32_t *>(b + 0x6B0D0);
+  const uint32_t c1 = *reinterpret_cast<volatile uint32_t *>(b + 0x6B8D0);
+  // Stage 6L: TGL DSI_CMD_TX_FREE (0x6B0D0/0x6B8D0) = 0x00001040 -> bits 7:0 = payload credits (0x40=64), bits 15:8 = header credits (0x10=16)!
+  if ((c0 & 0xFFU) >= 4U && ((c0 >> 8) & 0xFFU) >= 4U &&
+      (c1 & 0xFFU) >= 4U && ((c1 >> 8) & 0xFFU) >= 4U) { creditsOk = true; break; }
+  IODelay(20);
+ }
+ if (!creditsOk) {
+  drcDsiUnlock();
+  return false;
+ }
+ // MIPI DCS 0x51 12-bit Long Write (DT=0x39, WC=3, LP mode, PAYLOAD_PRESENT) to both DSI0 & DSI1
+ const uint32_t pyld = 0x51U | (((level12 >> 8) & 0x0FU) << 8) | ((level12 & 0xFFU) << 16);
+ const uint32_t hdr  = 0xC0000339U;
+ *reinterpret_cast<volatile uint32_t *>(b + 0x6B104) = pyld;
+ *reinterpret_cast<volatile uint32_t *>(b + 0x6B100) = hdr;
+ *reinterpret_cast<volatile uint32_t *>(b + 0x6B904) = pyld;
+ *reinterpret_cast<volatile uint32_t *>(b + 0x6B900) = hdr;
+ asm volatile("mfence" ::: "memory");
+ IODelay(150);
+ drcLastLevel12 = level12;
+ drcDsiUnlock();
+ return true;
+}
+static void drcSetDSIBrightness(uintptr_t rawVal) {
+ auto b = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+ if (!b) return;
+ const uint32_t v = static_cast<uint32_t>(rawVal);
+ __atomic_fetch_add(&drcBLDiag[0], 1, __ATOMIC_RELAXED);
+ drcBLDiag[1] = v;
+ if (v > drcBLDiag[2]) drcBLDiag[2] = v;
+ // macOS passes 16-bit 0..65535; map smoothly to 12-bit 0x0040..0x0FFF (anti-blackout floor = 0x0040!)
+ const uint32_t clamped = v > 65535U ? 65535U : v;
+ const uint32_t level12 = 0x0040U + (clamped * (0x0FFFU - 0x0040U)) / 65535U;
+ drcBLDiag[3] = level12;
+ if (v > 0x0200U) {
+  drcUserLevel12 = level12;
+  drcPowerDiag[7] = level12;
+ }
+ // Keep OLED pitch black while in display-sleep state
+ if (__atomic_load_n(&drcDisplaySleeping, __ATOMIC_ACQUIRE)) return;
+ // Stage 6I: Never flood DSI LP commands during WindowServer's initial boot flips (< 12 flips)!
+ if (__atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) < 12U) return;
+ if (level12 == drcLastLevel12) return;
+ drcSendDSILevel12(level12);
+}
+static uint32_t drcHandleDisplayPower(IOService *fb, uint32_t state) {
+ __atomic_fetch_add(&drcPowerDiag[0], 1, __ATOMIC_RELAXED);
+ drcPowerDiag[1] = state;
+ if (!fb || fb->getMetaClass()->getClassSize() < 0x4B90) return kIOReturnSuccess;
+ if (__atomic_exchange_n(&drcPowerBusy, 1U, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
+ auto evFn = reinterpret_cast<uint32_t (*)(IOService *, int, void *)>(drcHostFBEvent);
+ if (state < 2U) {
+  if (!__atomic_load_n(&drcDisplaySleeping, __ATOMIC_ACQUIRE)) {
+   if (evFn && !__atomic_load_n(&drcPowerOffNotified, __ATOMIC_ACQUIRE)) {
+    const uint32_t er = evFn(fb, 7, nullptr); // kIOFBNotifyWillPowerOff
+    drcPowerDiag[4] = er;
+    __atomic_store_n(&drcPowerOffNotified, 1U, __ATOMIC_RELEASE);
+   }
+   __atomic_store_n(&drcDisplaySleeping, 1U, __ATOMIC_RELEASE);
+   __atomic_fetch_add(&drcPowerDiag[2], 1, __ATOMIC_RELAXED);
+   // True 0-nit OLED pitch black while keeping DSI0+DSI1 PHY, TE, Pipe A & CDCLK alive!
+   drcSendDSILevel12(0x0000U, 2000);
+  }
+  *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb) + 0x4284) = state;
+  drcPowerDiag[6] = state;
+ } else {
+  const bool wasSleeping = __atomic_exchange_n(&drcDisplaySleeping, 0U, __ATOMIC_ACQ_REL) != 0U;
+  *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(fb) + 0x4284) = 2U;
+  drcPowerDiag[6] = 2U;
+  if (wasSleeping || __atomic_load_n(&drcPowerOffNotified, __ATOMIC_ACQUIRE)) {
+   __atomic_fetch_add(&drcPowerDiag[3], 1, __ATOMIC_RELAXED);
+   drcEnablePipeAIRQ();
+   drcKickDSIFrame();
+   const uint32_t restore = (drcUserLevel12 >= 0x0040U && drcUserLevel12 <= 0x0FFFU) ? drcUserLevel12 : 0x0600U;
+   drcSendDSILevel12(restore, 2000);
+   if (evFn && __atomic_exchange_n(&drcPowerOffNotified, 0U, __ATOMIC_ACQ_REL)) {
+    const uint32_t er = evFn(fb, 8, nullptr); // kIOFBNotifyDidPowerOn
+    drcPowerDiag[5] = er;
+   }
+  }
+ }
+ __atomic_store_n(&drcPowerBusy, 0U, __ATOMIC_RELEASE);
+ return kIOReturnSuccess;
+}
+static void drcKickDSIFrame() {
+ auto b = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+ if (!b) return;
+ if (!drcDsiTryLock()) return; // brightness LP command in flight — skip this kick safely
+ // Ensure DDI A + DDI B (DSI0 + DSI1) IO power & clocks remain alive!
+ const uint32_t curDdi = *reinterpret_cast<volatile uint32_t *>(b + 0x45454);
+ if ((curDdi & 0x0000000AU) != 0x0000000AU) {
+  *reinterpret_cast<volatile uint32_t *>(b + 0x45454) = curDdi | 0x0000000AU;
+  IODelay(100);
+ }
+ if (drcBootDPCLKA) {
+  const uint32_t curClk = *reinterpret_cast<volatile uint32_t *>(b + 0x164280);
+  // Stage 6F (proven by Stage 4Y vs 5D): Clear DDI A/B clock-off bits (11:10 = 00 -> 0x01E17000 = CLOCKS ON!)
+  const uint32_t wantClk = (curClk & ~0x00000C0FU) | (drcBootDPCLKA & 0x0000000FU);
+  if (curClk != wantClk) {
+   *reinterpret_cast<volatile uint32_t *>(b + 0x164280) = wantClk;
+   IODelay(50);
+  }
+ }
+ // Stage 6K: Once Plane 1A has latched macOS surface (0x701AC != 0 -> blocks 40..1023 live),
+ // safely restore any deferred Cursor A enable with disjoint DBUF blocks 0..39!
+ if (*reinterpret_cast<volatile uint32_t *>(b + 0x701AC) != 0U) {
+  const uint32_t wantCur = __atomic_load_n(&drcWantCurCtl, __ATOMIC_ACQUIRE);
+  if (wantCur != 0U) {
+   if (*reinterpret_cast<volatile uint32_t *>(b + 0x7017C) == 0U &&
+       (*reinterpret_cast<volatile uint32_t *>(b + 0x7027C) & 0xFFFU) >= 0x28U) {
+    *reinterpret_cast<volatile uint32_t *>(b + 0x7017C) = 0x00270000U;
+   }
+   *reinterpret_cast<volatile uint32_t *>(b + 0x70080) = wantCur;
+   *reinterpret_cast<volatile uint32_t *>(b + 0x70084) = *reinterpret_cast<volatile uint32_t *>(b + 0x70084);
+   asm volatile("mfence" ::: "memory");
+   __atomic_store_n(&drcWantCurCtl, 0U, __ATOMIC_RELEASE);
+  }
+ }
+ // Stage 6J: UEFI runs Master DSI0 (0x6B034) in 60Hz Periodic Frame Update mode (bit 29 = 0x20000000, Slave DSI1 = 0x0000000x).
+ // NEVER smash bit 31 (0x80000000) or Slave 0x6B834 mid-scanout (bit 0 = 1), which desyncs Dual-Link DSI and deadlocks at 0xA0000001!
+ // Only restore bit 29 on Master DSI0 if it was somehow cleared.
+ const uint32_t f0 = *reinterpret_cast<volatile uint32_t *>(b + 0x6B034);
+ if ((f0 & 0x20000000U) == 0U) {
+  *reinterpret_cast<volatile uint32_t *>(b + 0x6B034) = 0x20000000U;
+  asm volatile("mfence" ::: "memory");
+ }
+ drcDsiUnlock();
+}
+static bool drcLiveHPDSerialize(void *, void *, OSSerialize *s) {
+ static constexpr uint32_t regs[] {
+  0xC4000, 0xC4034, 0x44470, 0x44474, 0x44478, 0x1638A0,
+  0x45400, 0x45404, 0x46010, 0x70040, 0x70180, 0x7019C,
+  0x78000, 0x7B008, 0x7B808, 0x6B034, 0x44400, 0x44404, 0x4440C,
+  0x6B000, 0x6B030, 0x6B400, 0x6B830, 0x6B834, 0x6BC00,
+  0x70188, 0x70190, 0x701AC, 0x7027C, 0x44408, 0x44008,
+  0x45454, 0x164280, 0x46070, 0x46000, 0x6B404, 0x6BC04, 0x6B0D4, 0x6B0D8, 0x70008,
+  0x45504, 0x45008, 0x42000, 0x42080, 0x6B090, 0x6B890, 0x6B094, 0x6B894, 0x78004, 0x6B800, 0x6B80C,
+  0x70000, 0x70140, 0x7017C, 0x70240, 0x70244, 0x70268, 0x44FE8, 0x6B0D0, 0x6B8D0, 0x6B8D4, 0x6B8D8,
+  0x44030, 0x44038, 0x4447C, 0x45444, 0x163890, 0x163894, 0x1638C0, 0x64300
+ };
+ uint32_t out[arrsize(regs) * 2] {};
+ auto b = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+ const auto len = (b && tglTCBootstrap.mapping) ? tglTCBootstrap.mapping->getLength() : 0;
+ for (size_t i = 0; i < arrsize(regs); ++i) {
+  out[2 * i] = regs[i];
+  out[2 * i + 1] = (b && regs[i] + 4 <= len) ? *reinterpret_cast<volatile uint32_t *>(b + regs[i]) : 0xDEAD0000U;
+ }
+ auto d = OSData::withBytes(out, sizeof(out));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
+static bool drcLiveIOMRSerialize(void *, void *, OSSerialize *s) {
+ static constexpr uint32_t offs[] { 0x00, 0x04, 0x10, 0x14, 0x40, 0x50, 0x70, 0x74 };
+ uint32_t out[arrsize(offs) * 2] {};
+ for (size_t i = 0; i < arrsize(offs); ++i) {
+  out[2 * i] = offs[i];
+  out[2 * i + 1] = 0xDEAD0000U;
+ }
+ if (auto md = IOMemoryDescriptor::withPhysicalAddress(0xFBC10000ULL, 0x80, kIODirectionIn)) {
+  if (auto mp = md->map(kIOMapReadOnly | kIOMapInhibitCache)) {
+   auto base = reinterpret_cast<volatile uint8_t *>(mp->getVirtualAddress());
+   if (base) {
+    for (size_t i = 0; i < arrsize(offs); ++i) {
+     out[2 * i + 1] = *reinterpret_cast<volatile uint32_t *>(base + offs[i]);
+    }
+   }
+   mp->release();
+  }
+  md->release();
+ }
+ auto d = OSData::withBytes(out, sizeof(out));
+ if (!d) return false;
+ const bool ok = d->serialize(s);
+ d->release();
+ return ok;
+}
 static bool tglDPAltColdReady(void *controller) {
  auto &b=tglTCBootstrap;
  return controller && b.controller==controller &&
@@ -18090,6 +19885,7 @@ static bool tglPcodeGateSerialize(void *,void *,OSSerialize *serializer) {
 // Preserve the donor caller-serialization contract. This bookkeeping is not
 // a lock for native power transitions or a claim of concurrent AUX support.
 void XE::wrapTGLEnableAUXPower(void *power, uint32_t ddi) {
+	// Stage 6I: Keep AppleIntelPowerWell AUX power refcounts intact; block only 0x64010 packet send in wrapTGLRunAUX!
 	auto self = callbackXE;
 	if (self->tglAUXParentEligible(ddi) && !self->tglAUXParentOwner)
 		self->tglAUXParentOwner = power;
@@ -18132,6 +19928,10 @@ void XE::wrapTGLDisableAUXPower(void *power, uint32_t ddi) {
 }
 
 uint32_t XE::wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint32_t length, bool flag) {
+	if (drcDsiEnabled() && port) {
+		auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
+		if (cfg && (cfg[0] == 0 || cfg[0] == 1)) return kIOReturnNotReady;
+	}
 	const auto header = packet && length >= 4 ? packet[0] : 0;
 	const uint32_t args = length | (static_cast<uint32_t>(flag) << 16);
 	tglAUXRecord(port, 0, false, 0, command, args, header, header);
@@ -18141,6 +19941,20 @@ uint32_t XE::wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint3
 }
 
 uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t *data, uint32_t length) {
+	if (drcDsiLive && port) {
+		auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
+		if (cfg && cfg[0] == 0) {
+			__atomic_fetch_add(&drcStage2Trace[13], 1, __ATOMIC_RELAXED);
+			if (data && offset == 0 && length >= 128) {
+				uint8_t edid[128] {};
+				if (XELP::DSI::AppleAdapter::makePanelEDID(drcPanelMode, edid, 1)) {
+					memcpy(data, edid, sizeof(edid));
+					return kIOReturnSuccess;
+				}
+			}
+			return kIOReturnUnsupported;
+		}
+	}
 	tglAUXRecord(port, 4, false, 0, address, offset);
 	const auto result = FunctionCast(wrapTGLEDID, callbackXE->orgTGLEDID)(port, address, offset, data, length);
 	tglAUXRecord(port, 4, true, result, address, offset);
@@ -18160,6 +19974,13 @@ uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t 
 }
 
 uint32_t XE::wrapTGLPortState(void *port) {
+	if (drcDsiLive && port) {
+		auto b = static_cast<uint8_t *>(port);
+		auto cfg = *reinterpret_cast<uint32_t **>(b + 0x548);
+		if (cfg && cfg[0] == 0) {
+			__atomic_fetch_add(&drcStage2Trace[6], 1, __ATOMIC_RELAXED);
+		}
+	}
 	auto caller = __builtin_return_address(0);
 	tglConnectionRecord(port, 3, false, 0, 0, caller);
 	tglAUXRecord(port, 3, false, 0, 0, 0);
@@ -18182,6 +20003,18 @@ uint32_t XE::wrapTGLPortState(void *port) {
 uint32_t XE::wrapTGLFBDDC(void *fb, uint32_t block, uint8_t *data, uint64_t *length, uint32_t flags, void *path) {
 	auto bytes = static_cast<uint8_t *>(fb);
 	const auto index = *reinterpret_cast<uint32_t *>(bytes + 0x1DC);
+	if (drcDsiLive && index == 0) {
+		__atomic_fetch_add(&drcStage2Trace[4], 1, __ATOMIC_RELAXED);
+		if (!data || !length) return kIOReturnBadArgument;
+		const auto cap = *length; *length = 0;
+		if (block != 1) return kIOReturnUnsupported;
+		if (cap < 128) return kIOReturnBadArgument;
+		uint8_t edid[128] {};
+		if (!XELP::DSI::AppleAdapter::makePanelEDID(drcPanelMode, edid, 1)) return kIOReturnNotReady;
+		memcpy(data, edid, sizeof(edid));
+		*length = sizeof(edid);
+		return kIOReturnSuccess;
+	}
 	const auto pathOffset = *reinterpret_cast<int32_t *>(bytes + 0x3FD8) == -1 ? 0x49F0 : 0x4A08;
 	uint32_t values[] = {block, flags, path != nullptr || *reinterpret_cast<void **>(bytes + pathOffset) != nullptr,
 		*reinterpret_cast<uint16_t *>(bytes + 0x44E0), *reinterpret_cast<uint32_t *>(bytes + 0x45D8), 0xFFFFFFFFU};
@@ -18873,7 +20706,21 @@ uint32_t XE::wrapTGLFBGetAttr(void *fb, uint32_t attribute, unsigned long *value
 }
 
 uint32_t XE::wrapTGLFBSetAttr(void *fb, uint32_t attribute, unsigned long value) {
+	if (!drcHostFBEvent && callbackXE && callbackXE->hostFramebufferEvent)
+		drcHostFBEvent = callbackXE->hostFramebufferEvent;
 	const auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
+	if (drcDsiLive && id == 0) {
+		if (attribute == 0x626B6C74) {
+			drcSetDSIBrightness(value);
+			return kIOReturnSuccess;
+		}
+		if ((attribute == 0x706F7772U || attribute == 0x70777273U) &&
+			__atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U) {
+			return drcHandleDisplayPower(static_cast<IOService *>(fb), static_cast<uint32_t>(value));
+		}
+		if (attribute == 0x626B7376) return kIOReturnSuccess;
+		if (XELP::DSI::AppleAdapter::transportAttribute(attribute)) return kIOReturnUnsupported;
+	}
 	tglSnapshotFB(fb);
 	tglTrace(14, id, false, attribute, 0, 0, value);
 	const auto r = FunctionCast(wrapTGLFBSetAttr, callbackXE->orgTGLFBSetAttr)(fb, attribute, value);
@@ -19586,6 +21433,10 @@ bool XE::wrapTGLAllocateResources(void *fb) {
 }
 
 void XE::wrapTGLFBDisable(void *fb, bool flag) {
+	if (drcDsiLive && __atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U &&
+	    fb && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC) == 0) {
+		return;
+	}
 	auto caller = __builtin_return_address(0);
 	tglObserveResource(fb, nullptr, 3, false, 0, flag, 0, caller);
 	FunctionCast(wrapTGLFBDisable, callbackXE->orgTGLFBDisable)(fb, flag);
@@ -19888,6 +21739,11 @@ uint32_t XE::wrapTGLLightUpDP(void *controller, void *fb, void *path, const void
 }
 
 uint32_t XE::wrapTGLDisableDisplay(void *controller, void *fb, void *path, uint8_t flag) {
+	if (drcDsiLive && ((fb && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC) == 0) ||
+		(path && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(path) + 0x3640) == 0))) {
+		__atomic_fetch_add(&drcStage2Trace[9], 1, __ATOMIC_RELAXED);
+		return kIOReturnSuccess;
+	}
 	if (callbackXE->tglRetainedModeCaller && controller == callbackXE->tglObservationController)
 		endTGLBootMode(path);
 	auto caller = __builtin_return_address(0);
@@ -19930,6 +21786,10 @@ volatile uint8_t *XE::tglClockOrderTarget(void *controller, void *port, void *pa
 
 void XE::wrapTGLDisableClocks(void *controller, void *port, void *otherPort) {
  auto config=port?*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port)+0x548):nullptr;
+ if (drcDsiLive && config && config[0] == 0) {
+  __atomic_fetch_add(&drcStage2Trace[14], 1, __ATOMIC_RELAXED);
+  return;
+ }
  const bool combo=callbackXE->adlsDisplaySelected || (config && config[0]<2);
  bool keepPLL=false;
  if(combo && (!comboClockTarget(controller,port,otherPort) || !comboBeginClock(controller,port,false,keepPLL))) {
@@ -20319,6 +22179,10 @@ void XE::wrapTGLDisableHWDC6(void *controller) {
 
 void XE::wrapTGLComboEnableClocks(void *controller,void *port,void *other,uint32_t *params) {
     auto config=port?*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port)+0x548):nullptr;
+    if (drcDsiLive && config && config[0] == 0) {
+        __atomic_fetch_add(&drcStage2Trace[12], 1, __ATOMIC_RELAXED);
+        return;
+    }
     if(config && config[0]<2) {
         bool keep=false;
         if(!comboClockTarget(controller,port,other) || !comboBeginClock(controller,port,true,keep,other)) {
@@ -20426,6 +22290,7 @@ void XE::wrapTGLEngineEnable(void *power) {
 	tglObserveEngine(power, 0, true, caller);
 }
 void XE::wrapTGLEngineDisable(void *power) {
+	if (drcDsiLive && __atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U) return;
 	auto caller = __builtin_return_address(0);
 	tglObserveEngine(power, 1, false, caller);
 	FunctionCast(wrapTGLEngineDisable, callbackXE->orgTGLEngineDisable)(power);
@@ -20612,6 +22477,8 @@ void XE::tglObserveScanout(void *fb, void *plane, uint32_t event, bool done, uin
 // Capture native upload and, at its final write, read it back under native lock.
 // Per-thread slots span the synchronous gamma call; publication is after it has
 // returned and released its native register lock. Upload and readback stay separate.
+uint32_t drcDSIWLog[130] {};
+uint32_t drcEarlyW[260] {};
 void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 	if (callbackXE->tglActive && callbackXE->tglComboPLLFractionCaller &&
 		reinterpret_cast<uintptr_t>(__builtin_return_address(0)) == callbackXE->tglComboPLLFractionCaller) {
@@ -20649,7 +22516,125 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
 		reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(36,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
+	// DRC-WXX Phase 1 DSI probe & protection (-wex-drc-dsi)
+	static int drcDsiMode = -1;
+	if (drcDsiMode < 0) drcDsiMode = checkKernelArgument("-wex-drc-dsi") ? 1 : 0;
+	if (drcDsiMode > 0 && callbackXE->tglActive) {
+		if (drcDsiLive && ((reg >= 0x42000UL && reg < 0x47000UL) || (reg >= 0x60000UL && reg < 0x6C000UL) ||
+			(reg >= 0x70000UL && reg < 0x70100UL) || (reg >= 0x78000UL && reg < 0x7C000UL) ||
+			(reg >= 0xC0000UL && reg < 0xD0000UL))) {
+			const uint32_t ei = __atomic_fetch_add(&drcEarlyW[0], 1, __ATOMIC_RELAXED);
+			if (ei < 85) {
+				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+				drcEarlyW[1 + ei * 3] = static_cast<uint32_t>(reg);
+				drcEarlyW[2 + ei * 3] = value;
+				drcEarlyW[3 + ei * 3] = mb ? *reinterpret_cast<volatile uint32_t *>(mb + 0x70040) : 0xDEAD0000U;
+			}
+		}
+		const bool isPipeADsi =
+			(reg == 0x70008UL || (reg >= 0x7017CUL && reg <= 0x701ACUL) ||
+			 reg == 0x78000UL || reg == 0x78004UL ||
+			 reg == 0x7B008UL || reg == 0x7B808UL ||
+			 (reg >= 0x6B000UL && reg <= 0x6BC10UL) ||
+			 reg == 0x46010UL || reg == 0x45400UL || reg == 0x45404UL);
+		if (isPipeADsi) {
+			extern uint32_t drcDSIWLog[130];
+			const uint32_t idx = __atomic_fetch_add(&drcDSIWLog[0], 1, __ATOMIC_RELAXED);
+			if (idx < 64) {
+				drcDSIWLog[2 + 2 * idx] = static_cast<uint32_t>(reg);
+				drcDSIWLog[2 + 2 * idx + 1] = value;
+			}
+			// Protect UEFI-initialized DSI0/DSI1 transcoders, Splitter, CMD_FRMCTL, Pipe A & Plane 1A from teardown
+			// Also block ALL writes to PIPECONF_A (0x70008) so normal Transcoder A never fights DSI0+DSI1 on Pipe A!
+			if (reg == 0x70008UL) {
+				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+				return;
+			}
+			if ((reg == 0x7B008UL || reg == 0x7B808UL || reg == 0x70180UL || reg == 0x78000UL) && !(value & 0x80000000U)) {
+				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+				return;
+			}
+			if (reg == 0x6B034UL || reg == 0x6B834UL || reg == 0x6B0D4UL || reg == 0x6B8D4UL || reg == 0x45400UL || reg == 0x78004UL) {
+				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+				return;
+			}
+		}
+		// Stage 4Y: Protect DDI A (DSI0) & DDI B (DSI1) IO power and DDI_BUF_CTL_A/B (never block AUX 0x64010!)
+		if (reg == 0x45450UL || reg == 0x45454UL) {
+			value |= 0x0000000AU; // Always keep DDI_A_IO (bit 1) + DDI_B_IO (bit 3) powered
+		}
+		if (reg == 0x64000UL || reg == 0x64100UL) {
+			__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+			return;
+		}
+		// Never let Apple turn off DDI A (DSI0) or DDI B (DSI1) clocks, Combo PHYs, or enable FBC/AsyncFlip on Pipe A!
+		if (drcDsiLive) {
+			if ((reg >= 0x6C000UL && reg < 0x6D000UL) || (reg >= 0x162000UL && reg < 0x163000UL)) {
+				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+				return;
+			}
+			if (reg == 0x164280UL && drcBootDPCLKA) {
+				value = (value & ~0x00000C0FU) | (drcBootDPCLKA & 0x0000000FU);
+			}
+			// Stage 2Y: Disable FBC (0x43208 bit 31) and Async Flip (0x70180 bit 9) on Pipe A DSI Command Mode
+			if (reg == 0x43208UL) {
+				value &= ~0x80000000U;
+			}
+			if (reg == 0x70180UL) {
+				value &= ~0x00000200U;
+			}
+			// Stage 6K: Prevent Tiger Lake DBUF overlap hang at DSL=0x24..0x47 (Cursor Y=12..75)!
+			// While PLANE_SURFLIVE_1A (0x701AC) == 0, live Plane 1A still owns UEFI blocks 0..681.
+			// Keep CUR_BUF_CFG_A (0x7017C) = 0 and defer CUR_CTL_A (0x70080) enable until 0x701AC != 0!
+			if (reg == 0x7017CUL) {
+				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+				if (mb) {
+					if (*reinterpret_cast<volatile uint32_t *>(mb + 0x701AC) == 0U) {
+						value = 0U;
+					} else if (value == 0U && (*reinterpret_cast<volatile uint32_t *>(mb + 0x7027C) & 0xFFFU) >= 0x28U) {
+						value = 0x00270000U;
+					}
+				}
+			}
+			if (reg == 0x70080UL) {
+				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+				if (mb) {
+					if (*reinterpret_cast<volatile uint32_t *>(mb + 0x701AC) == 0U) {
+						__atomic_store_n(&drcWantCurCtl, value, __ATOMIC_RELEASE);
+						value = 0U;
+					} else {
+						__atomic_store_n(&drcWantCurCtl, 0U, __ATOMIC_RELEASE);
+						if (*reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) == 0U &&
+						    (*reinterpret_cast<volatile uint32_t *>(mb + 0x7027C) & 0xFFFU) >= 0x28U) {
+							*reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) = 0x00270000U;
+							asm volatile("mfence" ::: "memory");
+						}
+					}
+				}
+			}
+			if (reg == 0x70084UL) {
+				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+				if (mb && *reinterpret_cast<volatile uint32_t *>(mb + 0x701AC) != 0U &&
+				    *reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) == 0U &&
+				    (*reinterpret_cast<volatile uint32_t *>(mb + 0x7027C) & 0xFFFU) >= 0x28U) {
+					*reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) = 0x00270000U;
+					asm volatile("mfence" ::: "memory");
+				}
+			}
+		}
+		// DRC-WXX Type-C DP-Alt HPD fix: ensure North DE_HPD_IER (0x44478) enables TC1..TC4 + TBT1..TBT4
+		if (reg == 0x44478UL) {
+			value |= 0x000F000FU;
+		}
+	}
 	FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, reg, value);
+	// Stage 3B: Cursor kicks handled cleanly once in drcWrapSetCursorState/Image (no double-kick tearing!)
+	if (drcDsiMode > 0 && callbackXE->tglActive &&
+		((reg == 0x44474UL && (value & 0x000F0000U) != 0x000F0000U) ||
+		 (reg == 0x44038UL && (value & 0x00888888U) != 0))) {
+		FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, 0x4447CUL, 0x000F000FU);
+		FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, 0x44478UL, 0x000F000FU);
+	}
  // Sample PWM only at a native duty write while its caller owns power.
  // IORegistry reads consume this receipt; they never touch live MMIO.
  if(callbackXE->tglActive && reg==0xC8258 && callbackXE->orgTGLRegisterRead) {
@@ -21228,7 +23213,7 @@ uint32_t XE::wrapTGLSignalLevels(void *port, uint32_t swing, uint32_t emphasis, 
 	const bool target = callbackXE->tglDekelReady && !overrideConfig && config &&
 		callbackXE->tglLegacyTCEligible(config[0]) && config[3] == 1 &&
 		*reinterpret_cast<uint32_t *>(bytes + 0x550) == 4 &&
-		(rate == 6 || rate == 10 || rate == 20) &&
+		(rate == 6 || rate == 10 || rate == 20 || rate == 30) &&
 		swing <= 3 && emphasis <= 3 && swing + emphasis <= 3;
 	if (!target)
 		return FunctionCast(wrapTGLSignalLevels, callbackXE->orgTGLSignalLevels)(port, swing, emphasis, overrideConfig);
@@ -21434,8 +23419,8 @@ void XE::wrapTGLPortWriteReg(void *port, uint32_t reg, uint32_t value) {
 			*reinterpret_cast<uint32_t *>(bytes + 0x550) == 4 &&
 			*reinterpret_cast<uint32_t *>(bytes + 0x590) == reg) {
 			const auto rate = *reinterpret_cast<uint32_t *>(bytes + 0x128);
-			// Guard to the three sink-supported 8b/10b rates observed on MI646.
-			if (rate == 6 || rate == 10 || rate == 20) {
+			// Stage 6M: Allow HBR3 (rate == 30 -> 81 symbols) alongside RBR/HBR/HBR2.
+			if (rate == 6 || rate == 10 || rate == 20 || rate == 30) {
 				const uint32_t symbols = (rate * 27 + 9) / 10;
 				static uint32_t count {};
 				record[0] = __sync_add_and_fetch(&count, 1);
