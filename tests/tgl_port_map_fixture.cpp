@@ -53,7 +53,7 @@ struct PortFixture {
 };
 int main() {
  for(uint32_t mask=0;mask<17;++mask)for(uint32_t lanes:{1U,2U,4U})
- for(uint32_t rate:{6U,10U,20U})for(unsigned swing=0;swing<4;++swing)for(unsigned pre=0;pre<4;++pre) {
+ for(uint32_t rate:{6U,10U,20U,30U})for(unsigned swing=0;swing<4;++swing)for(unsigned pre=0;pre<4;++pre) {
   uint32_t regs[6],touched=0;for(auto &v:regs)v=0xA5CFFFFF;
   auto access=[&](uint32_t index,bool write,uint32_t &value) {
    assert(index>=0x42 && index<=0x47);unsigned i=index-0x42;
@@ -80,7 +80,7 @@ int main() {
  unsigned calls=0;
  auto fail=[&](uint32_t,bool,uint32_t &){++calls;return false;};
  assert(!TGLDPAltSignal::program(12,2,10,0,0,fail) && calls==1);
- assert(!TGLDPAltSignal::program(12,2,30,0,0,fail) && calls==1);
+ assert(!TGLDPAltSignal::program(12,2,40,0,0,fail) && calls==1);
  auto mismatch=[](uint32_t,bool write,uint32_t &v){if(!write)v=0;return true;};
  assert(!TGLDPAltSignal::program(12,2,10,0,0,mismatch));
  for(uint32_t ddi=0;ddi<10;++ddi)for(uint32_t lanes=0;lanes<6;++lanes) {
@@ -140,7 +140,7 @@ int main() {
   assert(m.resolveFia(0,f)==(tc<4));
   if(tc<4) assert(f.instance==0 && f.index==tc && f.live==0x1638A0 && f.altMask==(0x60u<<(8*tc)));
   assert(!m.resolveFia(0xffffffff,f));
-  for(bool q:{false,true}) for(unsigned rate:{6u,10u,20u}) for(unsigned i=0;i<22;++i) for(bool write:{false,true}) {
+  for(bool q:{false,true}) for(unsigned rate:{6u,10u,20u,30u}) for(unsigned i=0;i<22;++i) for(bool write:{false,true}) {
    quiet=q;PortFixture a(tc+3);
    *reinterpret_cast<uint32_t *>(a.port+0x128)=rate;
    auto before=a.mmio;uint32_t value=0x12500;

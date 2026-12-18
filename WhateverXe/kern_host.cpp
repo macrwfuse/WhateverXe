@@ -11,6 +11,9 @@
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_iokit.hpp>
 #include <IOKit/pci/IOPCIDevice.h>
+// The DRC host routes (USB and audio) are registered by their own entry
+// point, so the upstream XE::init() replay stays independent of them.
+void drcRegisterHostKexts();
 static size_t hostInstructionSize(const uint8_t *bytes,size_t length) {
  uint8_t code[32] {};memcpy(code,bytes,length<sizeof(code)?length:sizeof(code));
  Disassembler::hde_t ins {};
@@ -47,6 +50,7 @@ void XeHost::init() {
  lilu.onKextLoadForce(&backlight);
  lilu.onKextLoadForce(&surface);
  xe.init();
+ drcRegisterHostKexts();
  XeDataAccess::init();
 }
 void XeHost::captureFirmware() {

@@ -59,6 +59,12 @@ uint32_t providerProbe(void *p) {
  return XELP::legacyTGLMode(io,c[0],object.tglTCProbeMask());
 }
 
+// The DRC display patch observes the HPD state of the DSI port. The
+// fixture never brings that port up, so the observation stays inactive and
+// the upstream observer is exercised unchanged.
+static bool drcDsiLive = false;
+static uint32_t drcStage2Trace[16] {};
+
 // PRODUCTION_FUNCTIONS
 int main(int argc,char **) {
  // This exclusion fixture deliberately restricts the backend to TC2.

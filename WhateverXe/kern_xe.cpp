@@ -427,6 +427,15 @@ static KernelPatcher::KextInfo kextDRCHIDPair[] {
  { "org.voodoo.driver.VoodooHDA", kextDRCVHDAPaths, 1, {true}, {}, KernelPatcher::KextInfo::Unloaded },
 };
 static void drcProcessHIDKext(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+// The USB and the audio routes are registered separately from XE::init().
+// The upstream host fixture replays XE::init() in isolation, without the
+// Lilu plugin context of this file, so the registration lives behind its
+// own entry point and is called by the host at plugin start.
+void drcRegisterHostKexts() {
+ if (!checkKernelArgument("-wex-drc-dsi"))
+  return;
+ lilu.onKextLoadForce(kextDRCHIDPair, arrsize(kextDRCHIDPair), drcProcessHIDKext, nullptr);
+}
 static bool drcHIDDiagSerialize(void *, void *, OSSerialize *s) {
  auto d = OSData::withBytes(drcHIDDiag, sizeof(drcHIDDiag));
  if (!d) return false;
@@ -5305,9 +5314,6 @@ void XE::init() {
     lilu.onKextLoadForce(&kextAppleIntelTGLCompat);
     lilu.onKextLoadForce(&kextIntelTGL);
     lilu.onKextLoadForce(&kextIntelTGLFb);
-    if (checkKernelArgument("-wex-drc-dsi")) {
-        lilu.onKextLoadForce(kextDRCHIDPair, arrsize(kextDRCHIDPair), drcProcessHIDKext, nullptr);
-    }
 }
 
 void XE::selectProfile(const XELP::Profile &profile) {
@@ -19386,6 +19392,123 @@ struct TGLTCBootstrapState {
  volatile uint8_t *base {};uint32_t stage {};uint64_t record[16] {};
 };
 static TGLTCBootstrapState tglTCBootstrap;
+static bool tglDPAltColdReady(void *controller) {
+ auto &b=tglTCBootstrap;
+ return controller && b.controller==controller &&
+  __atomic_load_n(&b.stage,__ATOMIC_ACQUIRE)==2 && b.record[1]==0 &&
+  b.record[4]==0 && b.record[12] && b.record[11]==static_cast<uint32_t>(TGLTCCold::Phase::Blocked);
+}
+struct TGLTCBootstrapIO {
+ TGLTCBootstrapState &state;uintptr_t thread;
+ void coldLock(){IOLockLock(state.lock);}void coldUnlock(){IOLockUnlock(state.lock);}
+ bool pcodeTryLock(){return tglPcodeGate.tryAcquire(thread)==TGLPcodeGate::Status::Acquired;}
+ void pcodeUnlock(){tglPcodeGate.release(thread);}
+ uint32_t read(uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(state.base+reg);}
+ void write(uint32_t reg,uint32_t value){*reinterpret_cast<volatile uint32_t *>(state.base+reg)=value;}
+ uint64_t nowUs(){uint64_t t,n;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&n);return n/1000;}
+ void delayUs(unsigned n){IODelay(n);}void sleepMs(unsigned n){IOSleep(n);}
+};
+static void tglTCBootstrapRun(void *controller,bool ready) {
+ auto &s=tglTCBootstrap;uint32_t expected=0;
+ if(!__atomic_compare_exchange_n(&s.stage,&expected,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return;
+ struct Publish {TGLTCBootstrapState &s;~Publish(){__atomic_store_n(&s.stage,2,__ATOMIC_RELEASE);}} publish {s};
+ auto q=s.record;q[0]=348;q[1]=10;q[14]=ready;
+ uint64_t t;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,q+2);
+ if(!ready || !controller)return;
+ auto c=static_cast<uint8_t *>(controller);q[1]=11;
+ if(c[0x918])return; // simulated controller is not a hardware qualification
+ auto manager=*reinterpret_cast<uint8_t **>(c+0xC40);
+ auto map=OSDynamicCast(IOMemoryMap,*reinterpret_cast<OSObject **>(c+0xC70));
+ if(!manager || !map)return;
+ auto base=*reinterpret_cast<volatile uint8_t **>(manager+0x50);
+ const auto length=*reinterpret_cast<uint32_t *>(manager+0x60);q[15]=length;q[1]=12;
+ if(!base || length<0x138130 || map->getLength()<length ||
+    map->getVirtualAddress()!=reinterpret_cast<uintptr_t>(base))return;
+ q[1]=13;s.lock=IOLockAlloc();if(!s.lock)return;
+ s.controller=static_cast<IOService *>(controller);s.mapping=map;s.base=base;
+ s.controller->retain();s.mapping->retain();
+ TGLTCBootstrapIO io {s,reinterpret_cast<uintptr_t>(current_thread())};
+ const auto result=s.cold.beginBootstrap(io,reinterpret_cast<uintptr_t>(controller));
+ q[1]=0;q[4]=static_cast<uint32_t>(result.status);q[5]=static_cast<uint32_t>(result.transport.status);
+ q[6]=result.transport.mailbox;q[7]=result.transport.data;q[8]=result.transport.data1;
+ q[9]=result.transport.attempts;q[10]=s.cold.total;q[11]=static_cast<uint32_t>(s.cold.phase);
+ q[12]=s.cold.bootstrapHeld;q[13]=result.requested;
+ clock_get_uptime(&t);absolutetime_to_nanoseconds(t,q+3);
+}
+// Upper AUX runtime attachment under the IMMUTABLE whole-boot bootstrap.
+// This experiment never removes bootstrap or performs a final AUX unblock.
+// It does not claim Mode admission/drain coverage. No port pointer survives
+// the native call; the controller/map/cold lock remain held by the controller-wide protection.
+struct TGLBootstrapAUXStats {
+ uint32_t enabled {},stopSeen {};
+ uint64_t calls[3] {},bypass[3] {},acquireErrors[3] {},releaseErrors[3] {},nativeErrors[3] {};
+ uint64_t scoped[3][6] {},peak[6] {},nestedWrites[6] {},scopeOverflow {};
+ uintptr_t i2cThreads[6][32] {};
+};
+static TGLBootstrapAUXStats tglBootstrapAUX;
+template<class Operation> static uint32_t tglInvokeBootstrapAUX(bool ready,unsigned kind,void *port,Operation operation) {
+ if(!ready)return operation();
+ auto &stats=tglBootstrapAUX;auto &state=tglTCBootstrap;
+ __atomic_fetch_add(&stats.calls[kind],1,__ATOMIC_RELAXED);
+ auto p=static_cast<uint8_t *>(port);
+ auto config=p?*reinterpret_cast<uint32_t **>(p+0x548):nullptr;
+ const auto ddi=config?config[0]:9;
+ if(!__atomic_load_n(&stats.enabled,__ATOMIC_ACQUIRE) || ddi<3 || ddi>8 ||
+    *reinterpret_cast<void **>(p+0x578)!=*reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(state.controller)+0xC40)) {
+  __atomic_fetch_add(&stats.bypass[kind],1,__ATOMIC_RELAXED);return operation();
+ }
+ TGLTCBootstrapIO io {state,reinterpret_cast<uintptr_t>(current_thread())};
+ const auto owner=reinterpret_cast<uintptr_t>(state.controller);
+ if(!state.cold.bootstrapReady(io,owner)) {
+  __atomic_fetch_add(&stats.acquireErrors[kind],1,__ATOMIC_RELAXED);return kIOReturnNotReady;
+ }
+ auto result=state.cold.invokeAUX(io,owner,ddi,[&] {
+  __atomic_fetch_add(&stats.scoped[kind][ddi-3],1,__ATOMIC_RELAXED);
+  io.coldLock();const auto refs=state.cold.refs[ddi][static_cast<uint32_t>(TGLTCCold::Use::AUX)];io.coldUnlock();
+  auto peak=__atomic_load_n(&stats.peak[ddi-3],__ATOMIC_RELAXED);
+  while(refs>peak && !__atomic_compare_exchange_n(&stats.peak[ddi-3],&peak,refs,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)){}
+  unsigned slot=32;
+  if(kind==2){
+   for(unsigned i=0;i<32;++i){uintptr_t empty=0;
+    if(__atomic_compare_exchange_n(&stats.i2cThreads[ddi-3][i],&empty,io.thread,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)){slot=i;break;}
+   }
+   if(slot==32)__atomic_fetch_add(&stats.scopeOverflow,1,__ATOMIC_RELAXED);
+  }else if(kind==1){
+   for(auto &ownerThread:stats.i2cThreads[ddi-3])if(__atomic_load_n(&ownerThread,__ATOMIC_ACQUIRE)==io.thread){
+    __atomic_fetch_add(&stats.nestedWrites[ddi-3],1,__ATOMIC_RELAXED);break;
+   }
+  }
+  const auto native=operation();
+  if(slot<32)__atomic_store_n(&stats.i2cThreads[ddi-3][slot],0,__ATOMIC_RELEASE);
+  return native;
+ });
+ if(!result.executed){__atomic_fetch_add(&stats.acquireErrors[kind],1,__ATOMIC_RELAXED);return kIOReturnNotReady;}
+ if(!result.release.ok())__atomic_fetch_add(&stats.releaseErrors[kind],1,__ATOMIC_RELAXED);
+ if(result.operationResult)__atomic_fetch_add(&stats.nativeErrors[kind],1,__ATOMIC_RELAXED);
+ return result.operationResult;
+}
+static bool tglBootstrapAUXSerialize(void *,void *,OSSerialize *serializer) {
+ uint64_t q[60] {};q[0]=353;auto &s=tglBootstrapAUX;auto &b=tglTCBootstrap;
+ q[1]=__atomic_load_n(&s.enabled,__ATOMIC_ACQUIRE);q[2]=__atomic_load_n(&b.stage,__ATOMIC_ACQUIRE);
+ if(q[1] && q[2]==2){
+  IOLockLock(b.lock);q[3]=b.cold.bootstrapHeld;q[4]=b.cold.total;q[5]=static_cast<uint64_t>(b.cold.phase);
+  q[6]=b.cold.owner==reinterpret_cast<uintptr_t>(b.controller);
+  for(unsigned i=0;i<6;++i)q[41+i]=b.cold.refs[i+3][static_cast<uint32_t>(TGLTCCold::Use::AUX)];
+  IOLockUnlock(b.lock);
+ }
+ q[7]=__atomic_load_n(&s.stopSeen,__ATOMIC_RELAXED);
+ for(unsigned k=0;k<3;++k){
+  q[8+k]=__atomic_load_n(&s.calls[k],__ATOMIC_RELAXED);q[11+k]=__atomic_load_n(&s.bypass[k],__ATOMIC_RELAXED);
+  q[14+k]=__atomic_load_n(&s.acquireErrors[k],__ATOMIC_RELAXED);q[17+k]=__atomic_load_n(&s.releaseErrors[k],__ATOMIC_RELAXED);
+  q[20+k]=__atomic_load_n(&s.nativeErrors[k],__ATOMIC_RELAXED);
+  for(unsigned d=0;d<6;++d)q[23+6*k+d]=__atomic_load_n(&s.scoped[k][d],__ATOMIC_RELAXED);
+ }
+ for(unsigned d=0;d<6;++d){q[47+d]=__atomic_load_n(&s.peak[d],__ATOMIC_RELAXED);q[53+d]=__atomic_load_n(&s.nestedWrites[d],__ATOMIC_RELAXED);}
+ q[59]=__atomic_load_n(&s.scopeOverflow,__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+
 static volatile uint32_t drcWantCurCtl = 0;
 static void drcEnablePipeAIRQ() {
  auto b = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
@@ -19624,122 +19747,6 @@ static bool drcLiveIOMRSerialize(void *, void *, OSSerialize *s) {
  const bool ok = d->serialize(s);
  d->release();
  return ok;
-}
-static bool tglDPAltColdReady(void *controller) {
- auto &b=tglTCBootstrap;
- return controller && b.controller==controller &&
-  __atomic_load_n(&b.stage,__ATOMIC_ACQUIRE)==2 && b.record[1]==0 &&
-  b.record[4]==0 && b.record[12] && b.record[11]==static_cast<uint32_t>(TGLTCCold::Phase::Blocked);
-}
-struct TGLTCBootstrapIO {
- TGLTCBootstrapState &state;uintptr_t thread;
- void coldLock(){IOLockLock(state.lock);}void coldUnlock(){IOLockUnlock(state.lock);}
- bool pcodeTryLock(){return tglPcodeGate.tryAcquire(thread)==TGLPcodeGate::Status::Acquired;}
- void pcodeUnlock(){tglPcodeGate.release(thread);}
- uint32_t read(uint32_t reg){return *reinterpret_cast<volatile uint32_t *>(state.base+reg);}
- void write(uint32_t reg,uint32_t value){*reinterpret_cast<volatile uint32_t *>(state.base+reg)=value;}
- uint64_t nowUs(){uint64_t t,n;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&n);return n/1000;}
- void delayUs(unsigned n){IODelay(n);}void sleepMs(unsigned n){IOSleep(n);}
-};
-static void tglTCBootstrapRun(void *controller,bool ready) {
- auto &s=tglTCBootstrap;uint32_t expected=0;
- if(!__atomic_compare_exchange_n(&s.stage,&expected,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))return;
- struct Publish {TGLTCBootstrapState &s;~Publish(){__atomic_store_n(&s.stage,2,__ATOMIC_RELEASE);}} publish {s};
- auto q=s.record;q[0]=348;q[1]=10;q[14]=ready;
- uint64_t t;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,q+2);
- if(!ready || !controller)return;
- auto c=static_cast<uint8_t *>(controller);q[1]=11;
- if(c[0x918])return; // simulated controller is not a hardware qualification
- auto manager=*reinterpret_cast<uint8_t **>(c+0xC40);
- auto map=OSDynamicCast(IOMemoryMap,*reinterpret_cast<OSObject **>(c+0xC70));
- if(!manager || !map)return;
- auto base=*reinterpret_cast<volatile uint8_t **>(manager+0x50);
- const auto length=*reinterpret_cast<uint32_t *>(manager+0x60);q[15]=length;q[1]=12;
- if(!base || length<0x138130 || map->getLength()<length ||
-    map->getVirtualAddress()!=reinterpret_cast<uintptr_t>(base))return;
- q[1]=13;s.lock=IOLockAlloc();if(!s.lock)return;
- s.controller=static_cast<IOService *>(controller);s.mapping=map;s.base=base;
- s.controller->retain();s.mapping->retain();
- TGLTCBootstrapIO io {s,reinterpret_cast<uintptr_t>(current_thread())};
- const auto result=s.cold.beginBootstrap(io,reinterpret_cast<uintptr_t>(controller));
- q[1]=0;q[4]=static_cast<uint32_t>(result.status);q[5]=static_cast<uint32_t>(result.transport.status);
- q[6]=result.transport.mailbox;q[7]=result.transport.data;q[8]=result.transport.data1;
- q[9]=result.transport.attempts;q[10]=s.cold.total;q[11]=static_cast<uint32_t>(s.cold.phase);
- q[12]=s.cold.bootstrapHeld;q[13]=result.requested;
- clock_get_uptime(&t);absolutetime_to_nanoseconds(t,q+3);
-}
-// Upper AUX runtime attachment under the IMMUTABLE whole-boot bootstrap.
-// This experiment never removes bootstrap or performs a final AUX unblock.
-// It does not claim Mode admission/drain coverage. No port pointer survives
-// the native call; the controller/map/cold lock remain held by the controller-wide protection.
-struct TGLBootstrapAUXStats {
- uint32_t enabled {},stopSeen {};
- uint64_t calls[3] {},bypass[3] {},acquireErrors[3] {},releaseErrors[3] {},nativeErrors[3] {};
- uint64_t scoped[3][6] {},peak[6] {},nestedWrites[6] {},scopeOverflow {};
- uintptr_t i2cThreads[6][32] {};
-};
-static TGLBootstrapAUXStats tglBootstrapAUX;
-template<class Operation> static uint32_t tglInvokeBootstrapAUX(bool ready,unsigned kind,void *port,Operation operation) {
- if(!ready)return operation();
- auto &stats=tglBootstrapAUX;auto &state=tglTCBootstrap;
- __atomic_fetch_add(&stats.calls[kind],1,__ATOMIC_RELAXED);
- auto p=static_cast<uint8_t *>(port);
- auto config=p?*reinterpret_cast<uint32_t **>(p+0x548):nullptr;
- const auto ddi=config?config[0]:9;
- if(!__atomic_load_n(&stats.enabled,__ATOMIC_ACQUIRE) || ddi<3 || ddi>8 ||
-    *reinterpret_cast<void **>(p+0x578)!=*reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(state.controller)+0xC40)) {
-  __atomic_fetch_add(&stats.bypass[kind],1,__ATOMIC_RELAXED);return operation();
- }
- TGLTCBootstrapIO io {state,reinterpret_cast<uintptr_t>(current_thread())};
- const auto owner=reinterpret_cast<uintptr_t>(state.controller);
- if(!state.cold.bootstrapReady(io,owner)) {
-  __atomic_fetch_add(&stats.acquireErrors[kind],1,__ATOMIC_RELAXED);return kIOReturnNotReady;
- }
- auto result=state.cold.invokeAUX(io,owner,ddi,[&] {
-  __atomic_fetch_add(&stats.scoped[kind][ddi-3],1,__ATOMIC_RELAXED);
-  io.coldLock();const auto refs=state.cold.refs[ddi][static_cast<uint32_t>(TGLTCCold::Use::AUX)];io.coldUnlock();
-  auto peak=__atomic_load_n(&stats.peak[ddi-3],__ATOMIC_RELAXED);
-  while(refs>peak && !__atomic_compare_exchange_n(&stats.peak[ddi-3],&peak,refs,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)){}
-  unsigned slot=32;
-  if(kind==2){
-   for(unsigned i=0;i<32;++i){uintptr_t empty=0;
-    if(__atomic_compare_exchange_n(&stats.i2cThreads[ddi-3][i],&empty,io.thread,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)){slot=i;break;}
-   }
-   if(slot==32)__atomic_fetch_add(&stats.scopeOverflow,1,__ATOMIC_RELAXED);
-  }else if(kind==1){
-   for(auto &ownerThread:stats.i2cThreads[ddi-3])if(__atomic_load_n(&ownerThread,__ATOMIC_ACQUIRE)==io.thread){
-    __atomic_fetch_add(&stats.nestedWrites[ddi-3],1,__ATOMIC_RELAXED);break;
-   }
-  }
-  const auto native=operation();
-  if(slot<32)__atomic_store_n(&stats.i2cThreads[ddi-3][slot],0,__ATOMIC_RELEASE);
-  return native;
- });
- if(!result.executed){__atomic_fetch_add(&stats.acquireErrors[kind],1,__ATOMIC_RELAXED);return kIOReturnNotReady;}
- if(!result.release.ok())__atomic_fetch_add(&stats.releaseErrors[kind],1,__ATOMIC_RELAXED);
- if(result.operationResult)__atomic_fetch_add(&stats.nativeErrors[kind],1,__ATOMIC_RELAXED);
- return result.operationResult;
-}
-static bool tglBootstrapAUXSerialize(void *,void *,OSSerialize *serializer) {
- uint64_t q[60] {};q[0]=353;auto &s=tglBootstrapAUX;auto &b=tglTCBootstrap;
- q[1]=__atomic_load_n(&s.enabled,__ATOMIC_ACQUIRE);q[2]=__atomic_load_n(&b.stage,__ATOMIC_ACQUIRE);
- if(q[1] && q[2]==2){
-  IOLockLock(b.lock);q[3]=b.cold.bootstrapHeld;q[4]=b.cold.total;q[5]=static_cast<uint64_t>(b.cold.phase);
-  q[6]=b.cold.owner==reinterpret_cast<uintptr_t>(b.controller);
-  for(unsigned i=0;i<6;++i)q[41+i]=b.cold.refs[i+3][static_cast<uint32_t>(TGLTCCold::Use::AUX)];
-  IOLockUnlock(b.lock);
- }
- q[7]=__atomic_load_n(&s.stopSeen,__ATOMIC_RELAXED);
- for(unsigned k=0;k<3;++k){
-  q[8+k]=__atomic_load_n(&s.calls[k],__ATOMIC_RELAXED);q[11+k]=__atomic_load_n(&s.bypass[k],__ATOMIC_RELAXED);
-  q[14+k]=__atomic_load_n(&s.acquireErrors[k],__ATOMIC_RELAXED);q[17+k]=__atomic_load_n(&s.releaseErrors[k],__ATOMIC_RELAXED);
-  q[20+k]=__atomic_load_n(&s.nativeErrors[k],__ATOMIC_RELAXED);
-  for(unsigned d=0;d<6;++d)q[23+6*k+d]=__atomic_load_n(&s.scoped[k][d],__ATOMIC_RELAXED);
- }
- for(unsigned d=0;d<6;++d){q[47+d]=__atomic_load_n(&s.peak[d],__ATOMIC_RELAXED);q[53+d]=__atomic_load_n(&s.nestedWrites[d],__ATOMIC_RELAXED);}
- q[59]=__atomic_load_n(&s.scopeOverflow,__ATOMIC_RELAXED);
- auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
- const bool ok=data->serialize(serializer);data->release();return ok;
 }
 
 static bool tglTCBootstrapSerialize(void *,void *,OSSerialize *serializer) {

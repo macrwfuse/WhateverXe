@@ -16,8 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # The descriptor of the touch panel interface, 364 bytes, captured from the
 # device. It declares five digitizer contacts of 25600 x 16000 units and a
 # vendor collection with a broken logical maximum of 255.
-PANEL = (ROOT/'tests/fixtures/touch_panel_descriptor.hex').read_text().split()
-assert len(PANEL) * 0 == 0
+#
+# The fixture is one contiguous hex string, it is split into byte pairs here.
+PANEL = ''.join((ROOT/'tests/fixtures/touch_panel_descriptor.hex').read_text().split())
+assert len(PANEL) == 728, len(PANEL)
 
 
 def extract(source, pattern):
@@ -28,18 +30,24 @@ def extract(source, pattern):
 
 def main():
     source = read_source(ROOT/'WhateverXe/kern_drc_touch.cpp')
+    # The descriptor repair is replayed from the production implementation.
+    # The types and the logical ranges come from the same source, so a change
+    # of the panel geometry cannot silently pass this replay.
     body = '\n'.join([
+        extract(source, r'#define DRC_TOUCH_MAX_X \d+'),
+        extract(source, r'#define DRC_TOUCH_MAX_Y \d+'),
+        extract(source, r'struct DRCItem \{.*?\};'),
+        extract(source, r'struct DRCPanelInfo \{.*?\};'),
         extract(source, r'static size_t drcItemValueSize\(uint8_t prefix\) \{.*?\n\}'),
         extract(source, r'static bool drcParseItem\(const uint8_t \*buf, size_t len, size_t off, DRCItem &item\) \{.*?\n\}'),
         extract(source, r'static DRCPanelInfo drcSurveyDescriptor\(const uint8_t \*buf, size_t len\) \{.*?\n\}'),
+        extract(source, r'static uint32_t drcInputBits\(const uint8_t \*buf, size_t len\) \{.*?\n\}'),
         extract(source, r'static void drcCollectReportIds\(.*?\n\}'),
         extract(source, r'static uint8_t drcPickMouseReportID\(.*?\n\}'),
         extract(source, r'static size_t drcBuildMouseCollection\(.*?\n\}'),
         extract(source, r'static bool drcRebuildTouchDescriptor\(.*?\n\}'),
-        extract(source, r'static uint32_t drcInputBits\(.*?\n\}'),
         extract(source, r'static uint32_t drcPatchLogicalMax\(.*?\n\}'),
         extract(source, r'static uint32_t drcPatchTrackpadMouse\(.*?\n\}'),
-        extract(source, r'struct DRCItem \{.*?\};'),
     ])
     code = r'''
 #include <cassert>
@@ -48,14 +56,6 @@ def main():
 #include <cstdio>
 #include <string>
 #include <vector>
-
-struct DRCItem {
-	uint8_t type;
-	uint8_t tag;
-	uint32_t value;
-	size_t offset;
-	size_t length;
-};
 
 static uint32_t drcTouchDiag[16] {};
 static uint8_t drcTouchMouseRID = 0;
@@ -94,7 +94,7 @@ int main() {
 	assert(panel[356] == 0x7F);
 	// The digitizer ranges are untouched.
 	assert(panel[49] == 0x00 && panel[50] == 0x64);
-	assert(panel[62] == 0x80 && panel[63] == 0x3E);
+	assert(panel[59] == 0x80 && panel[60] == 0x3E);
 
 	// The descriptor is extended with an absolute mouse collection, the
 	// original descriptor is preserved.

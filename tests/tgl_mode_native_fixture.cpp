@@ -70,6 +70,11 @@ struct XE {
 };
 XE instance,*callbackXE=&instance;
 bool tglQuietTraining(){return true;}
+// The DRC display patch observes the DSI port's mode changes. This fixture
+// never brings that port up, so the observation stays inactive and the
+// upstream wrapper is exercised unchanged.
+static bool drcDsiLive = false;
+static uint32_t drcStage2Trace[16] {};
 // PRODUCTION_WRAPPER
 #undef __builtin_return_address
 // LEGACY_FIA_WRAPPER

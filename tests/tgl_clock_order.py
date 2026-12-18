@@ -27,6 +27,11 @@ struct XE {
 };
 XE obj,*callbackXE=&obj;
 TX
+// The DRC display patch guards the clock teardown of the DSI port. The
+// fixture never brings that port up, so the guard stays inactive and the
+// upstream teardown is exercised unchanged.
+static bool drcDsiLive = false;
+static uint32_t drcStage2Trace[16] {};
 FUNCTIONS
 alignas(8) uint8_t c[0xd00],p[0x600],d[0x3700],fb[0x4b00],a[0x100],mmio[0x16a000];uint32_t cfg[6];
 template<class T>void put(void*o,unsigned n,T v){memcpy((uint8_t*)o+n,&v,sizeof(v));}

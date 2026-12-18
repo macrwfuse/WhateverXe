@@ -70,7 +70,7 @@ int main(int argc,char**argv){
  alignas(8) uint8_t port[0x1000]={};uintptr_t vt[128]={};vt[0x1a0/8]=(uintptr_t)getmask;
  *(uintptr_t**)port=vt;uint32_t cfg[8]={4,0,1,1};*(uint32_t**)(port+0x548)=cfg;*(uint32_t*)(port+0x550)=4;
  const uint32_t oracle[2][10][3]={TABLES};unsigned checked=0;
- for(uint32_t rate:{6u,10u,20u}){*(uint32_t*)(port+0x128)=rate;unsigned idx=0;
+ for(uint32_t rate:{6u,10u,20u,30u}){*(uint32_t*)(port+0x128)=rate;unsigned idx=0;
   for(uint32_t swing=0;swing<4;swing++)for(uint32_t pre=0;pre<4-swing;pre++,idx++){
    for(auto&v:regs)v=0xa5fabcdf;
    assert(XE::wrapTGLSignalLevels(port,swing,pre,nullptr)==0);
@@ -87,7 +87,7 @@ int main(int argc,char**argv){
  object.tglDekelReady=false;check(port,1,1,nullptr);object.tglDekelReady=true;
  cfg[0]=1;check(port,1,1,nullptr);cfg[0]=4;cfg[3]=0;check(port,1,1,nullptr);cfg[3]=1;
  *(uint32_t*)(port+0x550)=2;check(port,1,1,nullptr);*(uint32_t*)(port+0x550)=4;
- *(uint32_t*)(port+0x128)=30;check(port,1,1,nullptr);*(uint32_t*)(port+0x128)=20;
+ *(uint32_t*)(port+0x128)=40;check(port,1,1,nullptr);*(uint32_t*)(port+0x128)=20;
  *(uint32_t**)(port+0x548)=nullptr;check(port,1,1,nullptr);
  printf("Native donor CPU replay: %u rate/level cases match primary tables; %u excluded calls preserve arguments/result. No GPU execution.\n",checked,calls);
 }

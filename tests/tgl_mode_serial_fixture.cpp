@@ -54,6 +54,11 @@ struct XE {
  bool tglModeResultReady=true;uint32_t tglModeResultCorrections{},tglModeSerializedCalls{};
 };
 XE instance,*callbackXE=&instance;
+// The DRC display patch observes the DSI port's mode changes. This fixture
+// never brings that port up, so the observation stays inactive and the
+// upstream wrapper is exercised unchanged.
+static bool drcDsiLive = false;
+static uint32_t drcStage2Trace[16] {};
 // PRODUCTION_WRAPPER
 alignas(8)uint8_t ports[2][0x600],controller[0x1000];uint32_t configs[2][8];
 std::atomic<uint32_t> owned{0};std::atomic<unsigned> auxGets[2],auxPuts[2],baseCalls[2];bool interleave;
