@@ -100,8 +100,11 @@ int main() {
 	assert(panel[59] == 0x80 && panel[60] == 0x3E);
 
 	// The descriptor is extended with an absolute mouse collection, the
-	// original descriptor is preserved.
-	std::vector<uint8_t> extended = panel;
+	// original descriptor is preserved. The production caller hands the
+	// repair a buffer with room for the appended collection, so the replay
+	// reserves the same headroom here.
+	std::vector<uint8_t> extended(panel.size() + 96, 0);
+	std::memcpy(extended.data(), panel.data(), panel.size());
 	size_t newLen = panel.size();
 	assert(drcRebuildTouchDescriptor(extended.data(), panel.size(), newLen));
 	assert(newLen > panel.size());
