@@ -4,9 +4,15 @@
 
 Use with WhateverXe Graphics 0.4.5.
 
+This release is the WhateverXe 0.8.6 baseline with the complete DRC-WXX
+patch set applied. It is intended for the Huawei MateBook E 2022.
+
 ### Added
 
-- On Tiger Lake laptops whose internal eDP display goes dark when macOS takes over from the boot screen, `-wex-tgl-edp-keep` lets you try keeping the firmware display mode. This can retain a lower color depth.
+- Support the dual-link Command-Mode MIPI DSI OLED panel of the Huawei MateBook E 2022, including the display power sequence that keeps the pipe alive across a display sleep.
+- Support the Type-C DP-Alt HBR3 link of the Huawei MateBook E 2022, which unlocks 2560x1440 at 120 Hz on a two lane dock.
+- Support the magnetically attached keyboard, precision touchpad and touch panel of the Huawei MateBook E 2022. The panel descriptor is extended with an absolute mouse collection, the panel reports are translated into absolute mouse reports, and the touchpad is bridged to VoodooInput as a native Magic Trackpad, so the system settings provide the multi finger gestures.
+- Add the `-wex-drc-dsi` boot argument to enable the DRC display and input support, and the `-wex-no-ec` boot argument to disable the embedded controller power wall control.
 
 ### Fixed
 
@@ -14,6 +20,7 @@ Use with WhateverXe Graphics 0.4.5.
 - Fix incorrect color-depth signaling when macOS reuses an existing eDP or DisplayPort link.
 - Fix an unnecessary delay during DisplayPort link training on displays that advertise extended receiver capabilities.
 - Fix a hardware video processing stall that could occur if interrupt retry setup failed at startup.
+- Fix the deadlock of the display buffer allocation, which could leave the panel white on the Huawei MateBook E 2022.
 
 ## 0.8.5
 
