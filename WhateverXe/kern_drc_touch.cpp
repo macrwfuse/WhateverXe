@@ -20,6 +20,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IOService.h>
 // IOService::getPlatform() returns an IOPlatformExpert. The full class
 // definition is needed to attach a nub to it, the forward declaration in
 // IOService.h is not enough.
@@ -60,12 +61,28 @@
 // published, a second mouse must not appear next to the trackpad.
 #define DRC_PAD_FALLBACK_AFTER 100
 
+// The contact flags of a panel or touchpad contact.
+//
+// The two interfaces order the two flag bits differently, so the bit that
+// carries the tip switch is not the same on both of them.
+//
+//   panel    09 42 09 47   bit 0 tip switch, bit 1 contact id valid
+//   touchpad 09 47 09 42   bit 0 contact id valid, bit 1 tip switch
+//
+// A contact that touches the surface sets the tip switch, the panel uses
+// bit 0 for it and the touchpad uses bit 1.
+#define DRC_PANEL_TIP 0x01
+#define DRC_PAD_TIP 0x02
+
 // Diagnostic counters, published in the IORegistry root.
 // [0]=hidHooked [1]=parseCalls [2]=descriptorRebuilt [3]=descriptorLen
 // [4]=rebuiltLen [5]=mouseReportID [6]=touchReports [7]=touchConverted
-// [8]=lastTouchX [9]=lastTouchY [10]=lastTouchCount [11]=lastFlags
+// [8]=lastTouchX [9]=lastTouchY [10]=lastTouchCount [11]=lastSlotFlags
 // [12]=releaseEvents [13]=scrollEvents [14]=tapEvents [15]=panelReportBits
-static uint32_t drcTouchDiag[16] {};
+// [16]=panelParseHits [17]=padParseHits [18]=vidRejected [19]=panelReportsSeen
+// [20]=lastContactCount [21]=firstSlotFlags [22]=secondSlotFlags
+// [23]=coordClamped [24]=foreignRejected [25]=panelDeviceSeen
+static uint32_t drcTouchDiag[26] {};
 
 // Raw bytes of the most recent touch panel report, for offline inspection.
 static uint32_t drcTouchRaw[32] {};
@@ -88,6 +105,37 @@ static bool drcTouchArmed = false;
 // The report id that carries the synthesised absolute mouse report.
 static uint8_t drcTouchMouseRID = 0;
 
+// The HID services of the touch panel.
+//
+// The magnet keyboard shares the vendor and product identifiers with the
+// touch panel, so the identifiers alone do not tell the two apart. The
+// services whose report descriptor was rebuilt are remembered, and only the
+// reports of those services are translated.
+//
+// The pointers are not retained, the services own them and outlive the module
+// registration. The check is a pointer comparison against the addresses that
+// were recorded, no reference is taken.
+//
+// The panel publishes more than one service that carries the descriptor, so
+// a small list is kept.
+static constexpr size_t kDRCTouchDeviceMax = 4;
+static IOService *drcTouchPanelDevices[kDRCTouchDeviceMax] {};
+static size_t drcTouchPanelDeviceCount = 0;
+
+// The HID service of the precision touchpad, tracked the same way.
+static IOService *drcTouchPadDevice = nullptr;
+
+// Remember a service whose report descriptor was rebuilt.
+static void drcRememberDevice(IOService **list, size_t &count, IOService *svc) {
+	if (!svc)
+		return;
+	for (size_t i = 0; i < count; ++i)
+		if (list[i] == svc)
+			return;
+	if (count < kDRCTouchDeviceMax)
+		list[count++] = svc;
+}
+
 // Touch panel gesture state.
 static int drcTouchPrevCount = 0;
 static bool drcTouchWasMulti = false;
@@ -102,24 +150,102 @@ static inline int8_t drcClampI8(int v) {
 	return static_cast<int8_t>(v < -127 ? -127 : (v > 127 ? 127 : v));
 }
 
-// Whether the object belongs to the magnet input suite.
+// Whether the object publishes the magnet input suite identifiers.
 //
 // The HID service publishes the identifiers as VendorID and ProductID, the
 // USB interface publishes them as idVendor and idProduct. Both paths carry
 // reports, so both are matched.
-static bool drcIsTouchHIDService(void *obj) {
+//
+// The result is tri state. The identifiers are not published while the HID
+// stack parses the report descriptor, so the absence of the properties is
+// not a rejection, it only means that the object cannot be identified yet.
+//
+//   1  the object carries the identifiers of the magnet input suite
+//   0  the object carries identifiers of another device
+//  -1  the object does not publish any identifier
+static int drcTouchVendorMatch(void *obj) {
 	if (!obj)
-		return false;
+		return -1;
 	auto svc = static_cast<IOService *>(obj);
 	auto vid = OSDynamicCast(OSNumber, svc->getProperty("VendorID"));
 	auto pid = OSDynamicCast(OSNumber, svc->getProperty("ProductID"));
-	if (vid && pid && vid->unsigned32BitValue() == DRC_TOUCH_VID &&
-	    pid->unsigned32BitValue() == DRC_TOUCH_PID)
-		return true;
+	if (vid && pid) {
+		if (vid->unsigned32BitValue() == DRC_TOUCH_VID &&
+		    pid->unsigned32BitValue() == DRC_TOUCH_PID)
+			return 1;
+		return 0;
+	}
 	auto uvid = OSDynamicCast(OSNumber, svc->getProperty("idVendor"));
 	auto upid = OSDynamicCast(OSNumber, svc->getProperty("idProduct"));
-	return uvid && upid && uvid->unsigned32BitValue() == DRC_TOUCH_VID &&
-		   upid->unsigned32BitValue() == DRC_TOUCH_PID;
+	if (uvid && upid) {
+		if (uvid->unsigned32BitValue() == DRC_TOUCH_VID &&
+		    upid->unsigned32BitValue() == DRC_TOUCH_PID)
+			return 1;
+		return 0;
+	}
+	return -1;
+}
+
+// Whether the object belongs to the magnet input suite.
+//
+// A device of another vendor is rejected. A device that does not publish any
+// identifier is accepted, because the report descriptor itself identifies
+// the panel and the touchpad of the magnet input suite, and the identifiers
+// are not published yet while the descriptor is parsed.
+static bool drcIsTouchHIDService(void *obj) {
+	return drcTouchVendorMatch(obj) != 0;
+}
+
+// Whether the object is a report source of the magnet input suite.
+//
+// The identifiers are published by the time the reports arrive, so this test
+// is strict. A report of a device that does not identify itself is left
+// alone, the magnet keyboard shares the vendor and product identifiers with
+// the touch panel and must not be rewritten.
+static bool drcIsTouchReportSource(void *obj) {
+	return drcTouchVendorMatch(obj) == 1;
+}
+
+// Whether the object is the touch panel or one of its children.
+//
+// The panel and the magnet keyboard share the vendor and product identifiers,
+// so the identifiers alone do not separate the two devices. The services whose
+// report descriptor was rebuilt are remembered, and a report is only
+// translated when it belongs to one of them.
+//
+// The reports of a panel arrive at the panel service itself and at its
+// interface services, so the ancestry is walked up to the panel.
+//
+// The walk stops when the panel is not known yet. The panel publishes its
+// services before the first report arrives, but if it does not, the report is
+// translated anyway, because the report id and the length identify a panel
+// frame on their own.
+static bool drcIsPanelService(void *obj) {
+	if (!obj)
+		return false;
+	if (drcTouchPanelDeviceCount == 0)
+		return true;
+	auto svc = static_cast<IOService *>(obj);
+	for (int depth = 0; depth < 8 && svc; ++depth) {
+		for (size_t i = 0; i < drcTouchPanelDeviceCount; ++i)
+			if (svc == drcTouchPanelDevices[i])
+				return true;
+		svc = OSDynamicCast(IOService, svc->getParentEntry(gIOServicePlane));
+	}
+	return false;
+}
+
+// Whether the object is the given service or one of its children.
+static bool drcIsServiceOf(void *obj, IOService *root) {
+	if (!obj || !root)
+		return false;
+	auto svc = static_cast<IOService *>(obj);
+	for (int depth = 0; depth < 8 && svc; ++depth) {
+		if (svc == root)
+			return true;
+		svc = OSDynamicCast(IOService, svc->getParentEntry(gIOServicePlane));
+	}
+	return false;
 }
 
 #pragma mark - HID report descriptor handling
@@ -349,6 +475,13 @@ static uint8_t drcPickMouseReportID(const uint8_t *buf, size_t len) {
 //   byte 6  wheel
 //   byte 7  AC pan
 //   bytes 8.. constant padding
+//
+// The collection opens with the Generic Desktop usage page and the Mouse
+// usage, so it becomes the primary collection of the device.
+//
+// The padding is declared inside the collection. A padding item outside of
+// any collection would not belong to the mouse report, so the report would
+// be shorter than the frame that is sent.
 static size_t drcBuildMouseCollection(uint8_t *out, size_t cap, uint8_t rid, size_t payloadLen) {
 	static constexpr uint8_t kHead[] {
 		0x05, 0x01, // Usage Page (Generic Desktop)
@@ -370,14 +503,16 @@ static size_t drcBuildMouseCollection(uint8_t *out, size_t cap, uint8_t rid, siz
 		0x15, 0x81, 0x25, 0x7F, // Logical Min -127, Logical Max 127
 		0x75, 0x08, 0x95, 0x01, 0x81, 0x06, // Wheel, 8 bit relative
 		0x05, 0x0C, 0x0A, 0x38, 0x02, 0x81, 0x06, // Consumer, AC pan
-		0xC0, 0xC0 // End Collection, End Collection
 	};
 	// The fixed part occupies seven payload bytes, the rest is padding.
 	const size_t used = 7;
 	if (payloadLen < used)
 		return 0;
 	const size_t pad = payloadLen - used;
-	size_t need = sizeof(kHead) + sizeof(kBody);
+	// The padding item is six bytes long, it needs a report size, a report
+	// count and the input item itself. The two end collection items close the
+	// physical and the application collection.
+	size_t need = sizeof(kHead) + sizeof(kBody) + 2;
 	if (pad > 0)
 		need += 6; // Report Size, Report Count, Input and the padding byte
 	if (need > cap)
@@ -397,14 +532,33 @@ static size_t drcBuildMouseCollection(uint8_t *out, size_t cap, uint8_t rid, siz
 		out[n++] = 0x81; // Input, constant
 		out[n++] = 0x01;
 	}
+	// The two end collection items close the physical and the application
+	// collection. The padding sits inside the physical collection, so the
+	// end collections come last.
+	out[n++] = 0xC0; // End Collection (Physical)
+	out[n++] = 0xC0; // End Collection (Application)
 	return n;
 }
 
 // Extend a touch panel report descriptor with an absolute mouse collection.
 //
-// The original digitizer collection is kept intact, so the device feature
-// report stays available, and an additional mouse collection describes the
-// reports that this module synthesises.
+// The mouse collection is placed in front of the descriptor, so it becomes
+// the primary collection of the device.
+//
+// The order matters. The system binds a HID device by its primary usage,
+// which is the usage of the first top level collection. The panel declares
+// itself as Digitizer, Touch Screen, and the system has no driver for a
+// touch screen, so a mouse collection that is appended behind the digitizer
+// is never claimed and the synthesised reports are dropped.
+//
+// The digitizer collection and the trailing vendor collection are kept, so
+// the feature report of the panel stays available. The mouse report is 248
+// bits, the same length as the digitizer report, so a rewritten frame is
+// accepted without a length mismatch.
+//
+// The original digitizer collection is located by its usage page and its
+// logical ranges, so a firmware revision with a different descriptor size is
+// handled as well.
 static bool drcRebuildTouchDescriptor(uint8_t *buf, size_t len, size_t &outLen) {
 	if (!buf || len < 16)
 		return false;
@@ -432,7 +586,11 @@ static bool drcRebuildTouchDescriptor(uint8_t *buf, size_t len, size_t &outLen) 
 	if (len + mouseLen > 2048)
 		return false;
 
-	memcpy(buf + len, mouse, mouseLen);
+	// The mouse collection goes in front, the original descriptor follows.
+	// The buffer is written from the back, so the original bytes survive the
+	// move.
+	memmove(buf + mouseLen, buf, len);
+	memcpy(buf, mouse, mouseLen);
 	outLen = len + mouseLen;
 	drcTouchMouseRID = rid;
 	drcTouchDiag[15] = info.reportBits;
@@ -529,13 +687,25 @@ static IOReturn drcWrapParseReportDesc(void *dev, IOMemoryDescriptor *report, ui
 				// logical maximum, repair it before the system parses it.
 				drcPatchLogicalMax(tmp, len);
 				// The touchpad mouse collection is upgraded in place.
-				drcPatchTrackpadMouse(tmp, len);
+				if (drcPatchTrackpadMouse(tmp, len)) {
+					__atomic_fetch_add(&drcTouchDiag[17], 1, __ATOMIC_RELAXED);
+					// Remember the service of the touchpad, so the reports
+					// of the panel are not read as touchpad reports.
+					drcTouchPadDevice = static_cast<IOService *>(dev);
+				}
 
 				size_t newLen = len;
 				if (drcRebuildTouchDescriptor(tmp, len, newLen)) {
 					drcTouchDiag[2] = 1;
 					drcTouchDiag[4] = static_cast<uint32_t>(newLen);
 					drcTouchDiag[5] = drcTouchMouseRID;
+					__atomic_fetch_add(&drcTouchDiag[16], 1, __ATOMIC_RELAXED);
+					// Remember the service, so the reports of the panel are
+					// told apart from the reports of the magnet keyboard,
+					// which shares the vendor and product identifiers.
+					drcRememberDevice(drcTouchPanelDevices, drcTouchPanelDeviceCount,
+						static_cast<IOService *>(dev));
+					__atomic_fetch_add(&drcTouchDiag[25], 1, __ATOMIC_RELAXED);
 					// Publish the repaired descriptor for offline inspection.
 					if (auto osd = OSData::withBytes(tmp, static_cast<unsigned int>(newLen))) {
 						static_cast<IOService *>(dev)->setProperty("DRCTouchReportDescriptor", osd);
@@ -839,7 +1009,8 @@ enum DRCPadResult {
 //
 // The report carries five contacts of five bytes each:
 //
-//   byte 0  contact flags, bit 0 marks a contact, bit 1 marks the tip
+//   byte 0  contact flags, bit 0 marks the contact identifier validity,
+//            bit 1 marks the tip switch
 //   byte 1  contact identifier in bits 2 to 5
 //   byte 2  X low,  byte 3 X high
 //   byte 4  Y low,  byte 5 Y high
@@ -849,7 +1020,11 @@ static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescri
 	uint32_t rtype, uint32_t opts) {
 	if (!dev || !report || rtype != 0)
 		return DRCPadUnhandled;
-	if (!drcIsTouchHIDService(dev))
+	if (!drcIsTouchReportSource(dev))
+		return DRCPadUnhandled;
+	// The touchpad service is known, so only its reports are read. A report
+	// of another device of the suite is left alone.
+	if (drcTouchPadDevice && !drcIsServiceOf(dev, drcTouchPadDevice))
 		return DRCPadUnhandled;
 
 	const size_t len = report->getLength();
@@ -867,8 +1042,10 @@ static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescri
 	int fx[5] {}, fy[5] {};
 	for (int k = 0; k < 5; ++k) {
 		const size_t off = 1 + static_cast<size_t>(k) * 5;
+		// The touchpad declares the contact identifier validity as the first
+		// of the two contact flags, so bit 1 marks the tip switch.
 		const bool conf = (buf[off] & 0x01) != 0;
-		const bool tip = (buf[off] & 0x02) != 0;
+		const bool tip = (buf[off] & DRC_PAD_TIP) != 0;
 		if (tip && conf) {
 			cids[n] = (buf[off] >> 2) & 0x0F;
 			fx[n] = static_cast<int>(buf[off + 1] | (uint16_t(buf[off + 2]) << 8));
@@ -928,14 +1105,16 @@ static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescri
  *
  *  The raw report carries five contacts of six bytes each:
  *
- *    byte 0  contact flags, bit 0 marks an active contact
+ *    byte 0  contact flags, bit 0 marks the tip switch
  *    byte 1  contact identifier
  *    byte 2  X low,  byte 3 X high
  *    byte 4  Y low,  byte 5 Y high
  *
- *  The report id is replaced by the one of the appended mouse collection and
- *  the first payload bytes carry the mouse data. The report length stays
- *  the same, so the frame is accepted by the system.
+ *  and the contact count of the panel in byte 30.
+ *
+ *  The report id is replaced by the one of the mouse collection and the
+ *  first payload bytes carry the mouse data. The report length stays the
+ *  same, so the frame is accepted by the system.
  *
  *  Returns true when the report was rewritten.
  */
@@ -943,10 +1122,21 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 	uint32_t rtype, uint32_t opts, IOReturn &outRet) {
 	if (!dev || !report || rtype != 0)
 		return false;
-	if (!drcIsTouchHIDService(dev))
+	if (!drcIsTouchReportSource(dev)) {
+		// A device of another vendor, or a device that does not identify
+		// itself. It is counted so a missing panel is not mistaken for a
+		// missing report.
+		__atomic_fetch_add(&drcTouchDiag[18], 1, __ATOMIC_RELAXED);
 		return false;
+	}
 	if (!drcTouchMouseRID)
 		return false;
+	// The magnet keyboard shares the identifiers with the panel, so the
+	// report is only translated when it belongs to the panel.
+	if (!drcIsPanelService(dev)) {
+		__atomic_fetch_add(&drcTouchDiag[24], 1, __ATOMIC_RELAXED);
+		return false;
+	}
 
 	const size_t len = report->getLength();
 	if (len < 32 || len > 64)
@@ -962,13 +1152,19 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 	uint16_t fx[5] {}, fy[5] {};
 	for (int k = 0; k < 5; ++k) {
 		const size_t off = 1 + static_cast<size_t>(k) * 6;
-		if (buf[off] & 0x01) {
+		// The panel declares the tip switch as the first of the two contact
+		// flags, so bit 0 marks a contact that touches the surface.
+		if (buf[off] & DRC_PANEL_TIP) {
 			uint16_t x = static_cast<uint16_t>(buf[off + 2] | (uint16_t(buf[off + 3]) << 8));
 			uint16_t y = static_cast<uint16_t>(buf[off + 4] | (uint16_t(buf[off + 5]) << 8));
-			if (x > DRC_TOUCH_MAX_X)
+			if (x > DRC_TOUCH_MAX_X) {
 				x = DRC_TOUCH_MAX_X;
-			if (y > DRC_TOUCH_MAX_Y)
+				__atomic_fetch_add(&drcTouchDiag[23], 1, __ATOMIC_RELAXED);
+			}
+			if (y > DRC_TOUCH_MAX_Y) {
 				y = DRC_TOUCH_MAX_Y;
+				__atomic_fetch_add(&drcTouchDiag[23], 1, __ATOMIC_RELAXED);
+			}
 			fx[n] = x;
 			fy[n] = y;
 			++n;
@@ -976,8 +1172,16 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 	}
 
 	__atomic_fetch_add(&drcTouchDiag[6], 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&drcTouchDiag[19], 1, __ATOMIC_RELAXED);
 	drcTouchDiag[10] = static_cast<uint32_t>(n);
 	drcTouchDiag[11] = buf[1];
+	// The contact count of the panel is the last byte of the payload, the
+	// frame carries one leading report id byte, so it is at offset 31. The
+	// flags of the first slot are at offset 1 and the flags of the second
+	// slot are at offset 7.
+	drcTouchDiag[20] = buf[31];
+	drcTouchDiag[21] = buf[1];
+	drcTouchDiag[22] = buf[7];
 	for (size_t k = 0; k < 32 && k < len; ++k)
 		drcTouchRaw[k] = buf[k];
 
