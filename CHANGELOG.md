@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.7
+
+Use with WhateverXe Graphics 0.4.5.
+
+This release is the WhateverXe 0.8.6 baseline with the complete DRC-WXX
+patch set applied. It is intended for the Huawei MateBook E 2022.
+
+### Fixed
+
+- Fix the touch panel of the magnet input suite not driving the pointer. The synthesised mouse report used the report id of the vendor collection of the panel, so the system read the frame as a vendor report and dropped it for the length mismatch. The mouse collection now uses a report id that the panel does not use.
+- Fix the touch panel of the magnet input suite not driving the pointer, because the device kept its Digitizer, Touch Screen usage and the system has no driver for a touch screen. The absolute mouse collection is now the primary collection of the device, the digitizer and the vendor collection are kept.
+- Fix the report descriptor of the touch panel of the magnet input suite, whose padding of the synthesised mouse report was declared outside of any collection.
+- Fix the report descriptor of the magnet input suite being left unrepaired, because the vendor and product identifiers are not published yet while the report descriptor is parsed.
+- Fix the reports of the magnet keyboard being rewritten as touch panel reports, by limiting the translation to the device whose descriptor was repaired.
+
 ## 0.8.6
 
 Use with WhateverXe Graphics 0.4.5.

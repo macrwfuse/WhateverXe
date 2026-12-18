@@ -1,13 +1,13 @@
 name: DRC-WXX full build
 
-# Builds WhateverXe 0.8.6 with the complete DRC-WXX-Hackintosh patch set
+# Builds WhateverXe 0.8.7 with the complete DRC-WXX-Hackintosh patch set
 # applied and the magnet input suite support merged into a single touch
 # module. The upstream CI stays untouched.
 
 on:
   push:
     branches: [feature/drc-wxx-full]
-    tags: ['0.8.6']
+    tags: ['0.8.7']
   workflow_dispatch:
 
 permissions:
@@ -98,7 +98,7 @@ jobs:
       - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
-          name: WhateverXe-0.8.6-DRC-full
+          name: WhateverXe-0.8.7-DRC-full
           path: build/dist/*
           if-no-files-found: error
       - name: Upload test results
@@ -126,7 +126,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: WhateverXe-0.8.6-DRC-full
+          name: WhateverXe-0.8.7-DRC-full
           path: dist
       - name: Attach the verified build artifact
         env:
