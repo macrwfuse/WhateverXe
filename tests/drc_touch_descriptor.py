@@ -125,7 +125,8 @@ int main() {
 	static const uint8_t kPadHead[] {
 		0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x0C, 0x09, 0x01, 0xA1, 0x00
 	};
-	std::memcpy(pad.data(), kPadHead, sizeof(kPadHead));
+	// The upgrade is guarded by the mouse collection at offset 126.
+	std::memcpy(pad.data() + 126, kPadHead, sizeof(kPadHead));
 	assert(drcPatchTrackpadMouse(pad.data(), pad.size()) == 1);
 	// The mouse collection now carries a wheel and an AC pan.
 	assert(pad[164] == 0x09 && pad[165] == 0x38); // Usage (Wheel)
