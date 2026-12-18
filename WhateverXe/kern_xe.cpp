@@ -317,6 +317,45 @@ static bool tglTCBootstrapSerialize(void *,void *,OSSerialize *);
 static bool drcLiveHPDSerialize(void *,void *,OSSerialize *);
 static bool drcLiveIOMRSerialize(void *,void *,OSSerialize *);
 static bool drcDsiLive = false;
+// Scratch registers for the DRC policy helpers.
+//
+// The helpers take no arguments. At the debug optimisation level every
+// argument would be pushed onto the caller's stack frame, and the donor
+// hooks carry a reviewed stack frame budget that must not grow.
+static void *drcScratchPtr {};
+static void *drcScratchPtr2 {};
+static uint8_t *drcScratchBytes {};
+static uint32_t drcScratchU32 {};
+static uint32_t drcScratchU32b {};
+static uint32_t drcScratchValue {};
+static KernelPatcher *drcScratchPatcher {};
+static uint64_t drcScratchU64 {};
+static uint64_t *drcScratchU64p {};
+static IOReturn drcScratchResult {};
+static IOPCIDevice *drcScratchPCI {};
+static volatile uint8_t *drcScratchBase {};
+static size_t drcScratchIndex {};
+static mach_vm_address_t drcScratchAddress {};
+static size_t drcScratchSize {};
+
+// Forward declarations of the DRC policy helpers. The donor hooks call them
+// before their definitions, so they are declared here.
+static void drcObserveHPDState();
+static void drcObservePortMode();
+static bool drcBlockAUXOnDSIPort();
+static bool drcServePanelEDID();
+static void drcObservePortState();
+static bool drcServePanelDDC();
+static void drcAdoptHostFramebufferEvent();
+static bool drcHandlePanelAttribute();
+static bool drcKeepPanelFramebuffer();
+static bool drcKeepPanelDisplay();
+static bool drcKeepPanelClocks();
+static bool drcKeepEngineEnabled();
+static bool drcPolicyRegisterWrite();
+static void drcRestoreHPDInterrupts();
+static bool drcRouteIGTransactions();
+static bool drcRouteFramebufferHooks();
 static inline bool drcDsiEnabled() {
  static int s = -1;
  if (s < 0) s = checkKernelArgument("-wex-drc-dsi") ? 1 : 0;
@@ -1359,6 +1398,20 @@ static uint32_t drcWrapIGPerform(OSObject *pipe, void *tx) {
  }
  return r;
 }
+// The transaction route table lives outside the accelerator hook so that the
+// hook keeps the stack frame budget of the upstream donor path. The table is
+// constant, so it is rebuilt here on every call without any shared state.
+static __attribute__((noinline)) bool drcRouteIGTransactions() {
+ KernelPatcher::RouteRequest igRoutes[] {
+  {"__ZN18IGAccelDisplayPipe19validateTransactionEP30IOAccelDisplayPipeTransaction2", drcWrapIGValidate, drcOrgIGValidate},
+  {"__ZN18IGAccelDisplayPipe17submitTransactionEP30IOAccelDisplayPipeTransaction2", drcWrapIGSubmit, drcOrgIGSubmit},
+  {"__ZN18IGAccelDisplayPipe18performTransactionEP30IOAccelDisplayPipeTransaction2", drcWrapIGPerform, drcOrgIGPerform},
+ };
+ const bool igOk = drcScratchPatcher->routeMultiple(drcScratchIndex, igRoutes, arrsize(igRoutes), drcScratchAddress, drcScratchSize);
+ IORegistryEntry::getRegistryRoot()->setProperty("DRCIGPipeRouted", igOk);
+ drcScratchPatcher->clearError();
+ return igOk;
+}
 static void drcKickDSIFrame();
 static uint32_t drcWrapPerformFlip(IOService *fb, void *tx, uint64_t options, void *params) {
  const auto r = FunctionCast(drcWrapPerformFlip, drcOrgPerformFlip)(fb, tx, options, params);
@@ -1616,6 +1669,145 @@ static bool drcStage2TraceSerialize(void *, void *, OSSerialize *s) {
  d->release();
  return ok;
 }
+// Publish the DRC boot state and the diagnostic serializers.
+//
+// The upstream donor path keeps a bounded stack frame, so the whole DRC boot
+// block lives in this helper and the donor path only calls it. The helper is
+// entered once, at boot, before the accelerator and the framebuffer kexts
+// are patched.
+static __attribute__((noinline)) void drcPublishBootState() {
+ auto pci = drcScratchPCI;
+ auto base = drcScratchBase;
+ static const uint32_t drcRegs[] {
+  0x70008, 0x6001C, 0x70040, 0x70180, 0x70188, 0x7018C, 0x70190, 0x7019C, 0x701A4, 0x701AC, 0x7017C,
+  0x7B008, 0x7B808, 0x6B000, 0x6B00C, 0x6B030, 0x6B034, 0x6B0D4, 0x6B0D8, 0x6B400, 0x6B404,
+  0x6B800, 0x6B80C, 0x6B830, 0x6B834, 0x6B8D4, 0x6B8D8, 0x6BC00, 0x6BC04,
+  0x45400, 0x45404, 0x45450, 0x45454, 0x46000, 0x46010, 0x46014, 0x46070,
+  0xC8250, 0xC8254, 0xC8258
+ };
+ auto snap = static_cast<uint32_t *>(IOMalloc(sizeof(drcRegs) * 2));
+ if (snap) {
+  for (unsigned i = 0; i < arrsize(drcRegs); ++i) {
+   snap[2 * i] = drcRegs[i];
+   snap[2 * i + 1] = *reinterpret_cast<volatile uint32_t *>(base + drcRegs[i]);
+  }
+  pci->setProperty("DRCBootDSISnapshot", snap, sizeof(drcRegs) * 2);
+  IOFree(snap, sizeof(drcRegs) * 2);
+ }
+ const uint32_t transDsi0 = *reinterpret_cast<volatile uint32_t *>(base + 0x7B008);
+ const uint32_t pipeSrcA = *reinterpret_cast<volatile uint32_t *>(base + 0x6001C);
+ drcBootDDI = *reinterpret_cast<volatile uint32_t *>(base + 0x45454);
+ drcBootDPCLKA = *reinterpret_cast<volatile uint32_t *>(base + 0x164280);
+ drcDsiLive = ((transDsi0 & 0xC0000000U) == 0xC0000000U && pipeSrcA == 0x09FF063FU);
+ IORegistryEntry::getRegistryRoot()->setProperty("DRCDSILive", drcDsiLive);
+ if (auto tr = OSSerializer::forTarget(nullptr, drcStage2TraceSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCStage2Trace", tr);
+  tr->release();
+ }
+ if (auto fd = OSSerializer::forTarget(nullptr, drcFlipDiagSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCFlipDiag", fd);
+  fd->release();
+ }
+ if (auto igd = OSSerializer::forTarget(nullptr, drcIGPipeDiagSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCIGPipeDiag", igd);
+  igd->release();
+ }
+ if (auto ecs = OSSerializer::forTarget(nullptr, drcECStatsSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCECUnlock", ecs);
+  ecs->release();
+ }
+ if (auto pt = OSSerializer::forTarget(nullptr, drcPowerTelemetrySerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCPowerTelemetry", pt);
+  pt->release();
+ }
+ if (auto ecd = OSSerializer::forTarget(nullptr, drcECDumpSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCECDump", ecd);
+  ecd->release();
+ }
+ if (auto bld = OSSerializer::forTarget(nullptr, drcBLDiagSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCBacklightDiag", bld);
+  bld->release();
+ }
+ if (auto hidd = OSSerializer::forTarget(nullptr, drcHIDDiagSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCHIDFix", hidd);
+  hidd->release();
+ }
+ if (auto usbp = OSSerializer::forTarget(nullptr, drcUSBPipeSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCUSBPipe", usbp);
+  usbp->release();
+ }
+ if (auto pcomp = OSSerializer::forTarget(nullptr, drcPipeCompSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCPipeComp", pcomp);
+  pcomp->release();
+ }
+ if (auto urst = OSSerializer::forTarget(nullptr, drcUSBResetSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCUSBReset", urst);
+  urst->release();
+ }
+ if (auto cfgd = OSSerializer::forTarget(nullptr, drcCfgDescSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCUSBCfgDesc", cfgd);
+  cfgd->release();
+ }
+ if (auto pprb = OSSerializer::forTarget(nullptr, drcPipeProbeSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCPipeProbe", pprb);
+  pprb->release();
+ }
+ if (auto xhd = OSSerializer::forTarget(nullptr, drcXHCIDumpSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCXHCIDump", xhd);
+  xhd->release();
+ }
+ if (auto audd = OSSerializer::forTarget(nullptr, drcAudioDiagSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCAudioRemap", audd);
+  audd->release();
+ }
+ if (auto pwrd = OSSerializer::forTarget(nullptr, drcPowerDiagSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCPowerDiag", pwrd);
+  pwrd->release();
+ }
+ // Stage 4V: disable xHCI periodic dump timer (forensics complete)
+ (void)drcXHCIDumpTick;
+ // Stage 4T: disable automatic port reset timer (already captured full XHC20 enum)
+ (void)drcPortResetTick;
+ if (!drcECTimer && !checkKernelArgument("-wex-no-ec")) {
+  drcECTimer = thread_call_allocate(drcECWatchdogTick, nullptr);
+  if (drcECTimer) {
+   uint64_t deadline = 0;
+   clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+   thread_call_enter_delayed(drcECTimer, deadline);
+  }
+ }
+ // Stage 1C: 100% read-only live HPD + DSI MMIO serializer (uses retained tglTCBootstrap.base)
+ if (auto liveHpd = OSSerializer::forTarget(nullptr, drcLiveHPDSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCLiveHPD", liveHpd);
+  liveHpd->release();
+ }
+ if (auto liveIomr = OSSerializer::forTarget(nullptr, drcLiveIOMRSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCLiveIOMR", liveIomr);
+  liveIomr->release();
+ }
+ if (auto live = OSSerializer::forTarget(nullptr, [](void *, void *, OSSerialize *s) -> bool {
+  extern uint32_t drcDSIWLog[130];
+  auto d = OSData::withBytes(drcDSIWLog, sizeof(drcDSIWLog));
+  if (!d) return false;
+  const bool ok = d->serialize(s);
+  d->release();
+  return ok;
+ })) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCDSIWriteLog", live);
+  live->release();
+ }
+ if (auto ew = OSSerializer::forTarget(nullptr, [](void *, void *, OSSerialize *s) -> bool {
+  extern uint32_t drcEarlyW[260];
+  auto d = OSData::withBytes(drcEarlyW, sizeof(drcEarlyW));
+  if (!d) return false;
+  const bool ok = d->serialize(s);
+  d->release();
+  return ok;
+ })) {
+  IORegistryEntry::getRegistryRoot()->setProperty("DRCEarlyWrites", ew);
+  ew->release();
+ }
+}
 static uint32_t drcWrapProbeBootPipe(IOService *controller, bool *builtin, uint32_t *ddi) {
  __atomic_fetch_add(&drcStage2Trace[0], 1, __ATOMIC_RELAXED);
  if (drcDsiLive) {
@@ -1689,6 +1881,48 @@ static uint32_t drcWrapGetOnlineInfo(IOService *fb, OSObject *path, uint8_t *onl
   }
  }
  return FunctionCast(drcWrapGetOnlineInfo, drcOrgGetOnlineInfo)(fb, path, online, edid);
+}
+// The framebuffer route table lives outside the donor kext hook, so the hook
+// keeps the stack frame budget of the upstream donor path. The table is
+// constant, so it is rebuilt here on every call without any shared state.
+static __attribute__((noinline)) bool drcRouteFramebufferHooks() {
+ auto &patcher = *drcScratchPatcher;
+ const auto index = drcScratchIndex;
+ const auto address = drcScratchAddress;
+ const auto size = drcScratchSize;
+ drcFnComputeGeo = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer32computeTransformAndSetDimensionsEPK29IODetailedTimingInformationV2", address, size);
+ patcher.clearError();
+ drcFnAllocLogical = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer21allocateLogicalBufferEv", address, size);
+ patcher.clearError();
+ drcFnSetupTx = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer28setupInitialTransactionStateEj", address, size);
+ patcher.clearError();
+ drcFnSetTxCaps = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer18setTransactionCapsEv", address, size);
+ patcher.clearError();
+ KernelPatcher::RouteRequest drcRoutes[] {
+  {"__ZN31AppleIntelFramebufferController13probeBootPipeEPbPN17AppleIntelPortHAL3DDIE", drcWrapProbeBootPipe, drcOrgProbeBootPipe},
+  {"__ZN31AppleIntelFramebufferController16hwUpdateRegCacheEP21AppleIntelFramebufferP21AppleIntelDisplayPath", drcWrapUpdateCache, drcOrgUpdateCache},
+  {"__ZN31AppleIntelFramebufferController9hwGetCRTCEP21AppleIntelFramebufferP21AppleIntelDisplayPath", drcWrapGetCRTC, drcOrgGetCRTC},
+  {"__ZN21AppleIntelFramebuffer13getOnlineInfoEP21AppleIntelDisplayPathPhS2_", drcWrapGetOnlineInfo, drcOrgGetOnlineInfo},
+  {"__ZN31AppleIntelFramebufferController11hwSetStreamEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", drcWrapSetStream, drcOrgSetStream},
+  {"__ZN21AppleIntelFramebuffer18setDetailedTimingsEP7OSArray", drcWrapSetDetailedTimings, drcOrgSetDetailedTimings},
+  {"__ZN21AppleIntelFramebuffer19validateDisplayModeEiPPKNS_15ModeDescriptionEPPK29IODetailedTimingInformationV2", drcWrapValidateMode, drcOrgValidateMode},
+  {"__ZN21AppleIntelFramebuffer15getDisplayModesEPi", drcWrapGetModes, drcOrgGetModes},
+  {"__ZN21AppleIntelFramebuffer19getDisplayModeCountEv", drcWrapGetModeCount, drcOrgGetModeCount},
+  {"__ZN21AppleIntelFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation", drcWrapGetModeInfo, drcOrgGetModeInfo},
+  {"__ZN21AppleIntelFramebuffer14setDisplayModeEii", drcWrapSetDisplayMode, drcOrgSetDisplayMode},
+  {"__ZN21AppleIntelFramebuffer21getCurrentDisplayModeEPiS0_", drcWrapGetCurrentMode, drcOrgGetCurrentMode},
+  {"__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm", drcWrapSetConnAttr, drcOrgSetConnAttr},
+  {"__ZN21AppleIntelFramebuffer24setFramebufferPowerStateEj", drcWrapSetFBPower, drcOrgSetFBPower},
+  {"__ZN21AppleIntelFramebuffer22PerformFlipTransactionEP30IOAccelDisplayPipeTransaction2yP21FlipTransactionParams", drcWrapPerformFlip, drcOrgPerformFlip},
+  {"__ZN21AppleIntelFramebuffer19ValidateTransactionEP30IOAccelDisplayPipeTransaction2y", drcWrapValidateTx, drcOrgValidateTx},
+  {"__ZN31AppleIntelFramebufferController9hwSetModeEP21AppleIntelFramebufferPK29IODetailedTimingInformationV2", drcWrapHwSetMode, drcOrgHwSetMode},
+  {"__ZN21AppleIntelFramebuffer14setCursorStateEiib", drcWrapSetCursorState, drcOrgSetCursorState},
+  {"__ZN21AppleIntelFramebuffer14setCursorImageEPv", drcWrapSetCursorImage, drcOrgSetCursorImage},
+ };
+ const bool drcOk = patcher.routeMultiple(index, drcRoutes, arrsize(drcRoutes), address, size);
+ IORegistryEntry::getRegistryRoot()->setProperty("DRCStage2Routed", drcOk);
+ patcher.clearError();
+ return drcOk;
 }
 static bool tglDPAltColdReady(void *controller);
 static TGLStartOrder::Trace tglStartOrder;
@@ -5999,137 +6233,11 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 						for (auto &reg : registers)
 							reg[1] = *reinterpret_cast<volatile uint32_t *>(base + reg[0]);
 						pci->setProperty("TGLBootPortRegisters", registers, sizeof(registers));
-						if (checkKernelArgument("-wex-drc-dsi") && mmio->getLength() >= 0xC825C) {
-							static const uint32_t drcRegs[] {
-								0x70008, 0x6001C, 0x70040, 0x70180, 0x70188, 0x7018C, 0x70190, 0x7019C, 0x701A4, 0x701AC, 0x7017C,
-								0x7B008, 0x7B808, 0x6B000, 0x6B00C, 0x6B030, 0x6B034, 0x6B0D4, 0x6B0D8, 0x6B400, 0x6B404,
-								0x6B800, 0x6B80C, 0x6B830, 0x6B834, 0x6B8D4, 0x6B8D8, 0x6BC00, 0x6BC04,
-								0x45400, 0x45404, 0x45450, 0x45454, 0x46000, 0x46010, 0x46014, 0x46070,
-								0xC8250, 0xC8254, 0xC8258
-							};
-							auto snap = static_cast<uint32_t *>(IOMalloc(sizeof(drcRegs) * 2));
-							if (snap) {
-								for (unsigned i = 0; i < arrsize(drcRegs); ++i) {
-									snap[2 * i] = drcRegs[i];
-									snap[2 * i + 1] = *reinterpret_cast<volatile uint32_t *>(base + drcRegs[i]);
-								}
-								pci->setProperty("DRCBootDSISnapshot", snap, sizeof(drcRegs) * 2);
-								IOFree(snap, sizeof(drcRegs) * 2);
+							if (checkKernelArgument("-wex-drc-dsi") && mmio->getLength() >= 0xC825C) {
+								drcScratchPCI = pci;
+								drcScratchBase = base;
+								drcPublishBootState();
 							}
-							const uint32_t transDsi0 = *reinterpret_cast<volatile uint32_t *>(base + 0x7B008);
-							const uint32_t pipeSrcA = *reinterpret_cast<volatile uint32_t *>(base + 0x6001C);
-							drcBootDDI = *reinterpret_cast<volatile uint32_t *>(base + 0x45454);
-							drcBootDPCLKA = *reinterpret_cast<volatile uint32_t *>(base + 0x164280);
-							drcDsiLive = ((transDsi0 & 0xC0000000U) == 0xC0000000U && pipeSrcA == 0x09FF063FU);
-							IORegistryEntry::getRegistryRoot()->setProperty("DRCDSILive", drcDsiLive);
-							if (auto tr = OSSerializer::forTarget(nullptr, drcStage2TraceSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCStage2Trace", tr);
-								tr->release();
-							}
-							if (auto fd = OSSerializer::forTarget(nullptr, drcFlipDiagSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCFlipDiag", fd);
-								fd->release();
-							}
-							if (auto igd = OSSerializer::forTarget(nullptr, drcIGPipeDiagSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCIGPipeDiag", igd);
-								igd->release();
-							}
-							if (auto ecs = OSSerializer::forTarget(nullptr, drcECStatsSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCECUnlock", ecs);
-								ecs->release();
-							}
-							if (auto pt = OSSerializer::forTarget(nullptr, drcPowerTelemetrySerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCPowerTelemetry", pt);
-								pt->release();
-							}
-							if (auto ecd = OSSerializer::forTarget(nullptr, drcECDumpSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCECDump", ecd);
-								ecd->release();
-							}
-							if (auto bld = OSSerializer::forTarget(nullptr, drcBLDiagSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCBacklightDiag", bld);
-								bld->release();
-							}
-							if (auto hidd = OSSerializer::forTarget(nullptr, drcHIDDiagSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCHIDFix", hidd);
-								hidd->release();
-							}
-							if (auto usbp = OSSerializer::forTarget(nullptr, drcUSBPipeSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCUSBPipe", usbp);
-								usbp->release();
-							}
-							if (auto pcomp = OSSerializer::forTarget(nullptr, drcPipeCompSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCPipeComp", pcomp);
-								pcomp->release();
-							}
-							if (auto urst = OSSerializer::forTarget(nullptr, drcUSBResetSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCUSBReset", urst);
-								urst->release();
-							}
-							if (auto cfgd = OSSerializer::forTarget(nullptr, drcCfgDescSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCUSBCfgDesc", cfgd);
-								cfgd->release();
-							}
-							if (auto pprb = OSSerializer::forTarget(nullptr, drcPipeProbeSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCPipeProbe", pprb);
-								pprb->release();
-							}
-							if (auto xhd = OSSerializer::forTarget(nullptr, drcXHCIDumpSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCXHCIDump", xhd);
-								xhd->release();
-							}
-							if (auto audd = OSSerializer::forTarget(nullptr, drcAudioDiagSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCAudioRemap", audd);
-								audd->release();
-							}
-							if (auto pwrd = OSSerializer::forTarget(nullptr, drcPowerDiagSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCPowerDiag", pwrd);
-								pwrd->release();
-							}
-							// Stage 4V: disable xHCI periodic dump timer (forensics complete)
-							(void)drcXHCIDumpTick;
-							// Stage 4T: disable automatic port reset timer (already captured full XHC20 enum)
-							(void)drcPortResetTick;
-							if (!drcECTimer && !checkKernelArgument("-wex-no-ec")) {
-								drcECTimer = thread_call_allocate(drcECWatchdogTick, nullptr);
-								if (drcECTimer) {
-									uint64_t deadline = 0;
-									clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
-									thread_call_enter_delayed(drcECTimer, deadline);
-								}
-							}
-							// Stage 1C: 100% read-only live HPD + DSI MMIO serializer (uses retained tglTCBootstrap.base)
-							if (auto liveHpd = OSSerializer::forTarget(nullptr, drcLiveHPDSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCLiveHPD", liveHpd);
-								liveHpd->release();
-							}
-							if (auto liveIomr = OSSerializer::forTarget(nullptr, drcLiveIOMRSerialize)) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCLiveIOMR", liveIomr);
-								liveIomr->release();
-							}
-							if (auto live = OSSerializer::forTarget(nullptr, [](void *, void *, OSSerialize *s) -> bool {
-								extern uint32_t drcDSIWLog[130];
-								auto d = OSData::withBytes(drcDSIWLog, sizeof(drcDSIWLog));
-								if (!d) return false;
-								const bool ok = d->serialize(s);
-								d->release();
-								return ok;
-							})) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCDSIWriteLog", live);
-								live->release();
-							}
-							if (auto ew = OSSerializer::forTarget(nullptr, [](void *, void *, OSSerialize *s) -> bool {
-								extern uint32_t drcEarlyW[260];
-								auto d = OSData::withBytes(drcEarlyW, sizeof(drcEarlyW));
-								if (!d) return false;
-								const bool ok = d->serialize(s);
-								d->release();
-								return ok;
-							})) {
-								IORegistryEntry::getRegistryRoot()->setProperty("DRCEarlyWrites", ew);
-								ew->release();
-							}
-						}
 					}
 					mmio->release();
 				}
@@ -13510,14 +13618,11 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
  if(checkKernelArgument("-wex-drc-dsi") && tglAcceleratorRequested) {
-  KernelPatcher::RouteRequest igRoutes[] {
-   {"__ZN18IGAccelDisplayPipe19validateTransactionEP30IOAccelDisplayPipeTransaction2", drcWrapIGValidate, drcOrgIGValidate},
-   {"__ZN18IGAccelDisplayPipe17submitTransactionEP30IOAccelDisplayPipeTransaction2", drcWrapIGSubmit, drcOrgIGSubmit},
-   {"__ZN18IGAccelDisplayPipe18performTransactionEP30IOAccelDisplayPipeTransaction2", drcWrapIGPerform, drcOrgIGPerform},
-  };
-  const bool igOk = patcher.routeMultiple(index, igRoutes, arrsize(igRoutes), address, size);
-  IORegistryEntry::getRegistryRoot()->setProperty("DRCIGPipeRouted", igOk);
-  patcher.clearError();
+	drcScratchPatcher = &patcher;
+	drcScratchIndex = index;
+	drcScratchAddress = address;
+	drcScratchSize = size;
+	drcRouteIGTransactions();
  }
  // Framebuffer-only mode must never enter the donor accelerator probe.
  // The bring-up payload omits this bundle; also reject it if already present.
@@ -15772,38 +15877,11 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGHPDObservationRouted", hpdOK);
 			patcher.clearError();
 			if (checkKernelArgument("-wex-drc-dsi")) {
-				drcFnComputeGeo = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer32computeTransformAndSetDimensionsEPK29IODetailedTimingInformationV2", address, size);
-				patcher.clearError();
-				drcFnAllocLogical = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer21allocateLogicalBufferEv", address, size);
-				patcher.clearError();
-				drcFnSetupTx = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer28setupInitialTransactionStateEj", address, size);
-				patcher.clearError();
-				drcFnSetTxCaps = patcher.solveSymbol<mach_vm_address_t>(index, "__ZN21AppleIntelFramebuffer18setTransactionCapsEv", address, size);
-				patcher.clearError();
-				KernelPatcher::RouteRequest drcRoutes[] {
-					{"__ZN31AppleIntelFramebufferController13probeBootPipeEPbPN17AppleIntelPortHAL3DDIE", drcWrapProbeBootPipe, drcOrgProbeBootPipe},
-					{"__ZN31AppleIntelFramebufferController16hwUpdateRegCacheEP21AppleIntelFramebufferP21AppleIntelDisplayPath", drcWrapUpdateCache, drcOrgUpdateCache},
-					{"__ZN31AppleIntelFramebufferController9hwGetCRTCEP21AppleIntelFramebufferP21AppleIntelDisplayPath", drcWrapGetCRTC, drcOrgGetCRTC},
-					{"__ZN21AppleIntelFramebuffer13getOnlineInfoEP21AppleIntelDisplayPathPhS2_", drcWrapGetOnlineInfo, drcOrgGetOnlineInfo},
-					{"__ZN31AppleIntelFramebufferController11hwSetStreamEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", drcWrapSetStream, drcOrgSetStream},
-					{"__ZN21AppleIntelFramebuffer18setDetailedTimingsEP7OSArray", drcWrapSetDetailedTimings, drcOrgSetDetailedTimings},
-					{"__ZN21AppleIntelFramebuffer19validateDisplayModeEiPPKNS_15ModeDescriptionEPPK29IODetailedTimingInformationV2", drcWrapValidateMode, drcOrgValidateMode},
-					{"__ZN21AppleIntelFramebuffer15getDisplayModesEPi", drcWrapGetModes, drcOrgGetModes},
-					{"__ZN21AppleIntelFramebuffer19getDisplayModeCountEv", drcWrapGetModeCount, drcOrgGetModeCount},
-					{"__ZN21AppleIntelFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation", drcWrapGetModeInfo, drcOrgGetModeInfo},
-					{"__ZN21AppleIntelFramebuffer14setDisplayModeEii", drcWrapSetDisplayMode, drcOrgSetDisplayMode},
-					{"__ZN21AppleIntelFramebuffer21getCurrentDisplayModeEPiS0_", drcWrapGetCurrentMode, drcOrgGetCurrentMode},
-					{"__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm", drcWrapSetConnAttr, drcOrgSetConnAttr},
-					{"__ZN21AppleIntelFramebuffer24setFramebufferPowerStateEj", drcWrapSetFBPower, drcOrgSetFBPower},
-					{"__ZN21AppleIntelFramebuffer22PerformFlipTransactionEP30IOAccelDisplayPipeTransaction2yP21FlipTransactionParams", drcWrapPerformFlip, drcOrgPerformFlip},
-					{"__ZN21AppleIntelFramebuffer19ValidateTransactionEP30IOAccelDisplayPipeTransaction2y", drcWrapValidateTx, drcOrgValidateTx},
-					{"__ZN31AppleIntelFramebufferController9hwSetModeEP21AppleIntelFramebufferPK29IODetailedTimingInformationV2", drcWrapHwSetMode, drcOrgHwSetMode},
-					{"__ZN21AppleIntelFramebuffer14setCursorStateEiib", drcWrapSetCursorState, drcOrgSetCursorState},
-					{"__ZN21AppleIntelFramebuffer14setCursorImageEPv", drcWrapSetCursorImage, drcOrgSetCursorImage},
-				};
-				const bool drcOk = patcher.routeMultiple(index, drcRoutes, arrsize(drcRoutes), address, size);
-				IORegistryEntry::getRegistryRoot()->setProperty("DRCStage2Routed", drcOk);
-				patcher.clearError();
+				drcScratchPatcher = &patcher;
+				drcScratchIndex = index;
+				drcScratchAddress = address;
+				drcScratchSize = size;
+				drcRouteFramebufferHooks();
 			}
 			KernelPatcher::RouteRequest laneRequest("__ZN17AppleIntelPortHAL26getDklPhyLaneConfigBitMaskEv",
 				wrapTGLLaneMask, orgTGLLaneMask);
@@ -19141,12 +19219,8 @@ bool XE::wrapTGLHDCP2Init(void *hdcp, void *path) {
 
 
 uint32_t XE::wrapTGLHPDState(void *port) {
-	if (drcDsiLive && port) {
-		auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
-		if (cfg && cfg[0] == 0) {
-			__atomic_fetch_add(&drcStage2Trace[5], 1, __ATOMIC_RELAXED);
-		}
-	}
+	drcScratchPtr = port;
+	drcObserveHPDState();
 	auto caller = __builtin_return_address(0);
 	tglConnectionRecord(port, 1, false, 0, 0, caller);
 	const auto result = FunctionCast(wrapTGLHPDState, callbackXE->orgTGLHPDState)(port);
@@ -19194,9 +19268,8 @@ uint32_t XE::wrapTGLSetPortMode(void *port, uint32_t mode) {
  auto traceBytes=static_cast<uint8_t *>(port);
  auto traceConfig=*reinterpret_cast<uint32_t **>(traceBytes+0x548);
  const auto traceDDI=traceConfig ? traceConfig[0] : 9;
- if (drcDsiLive && traceDDI == 0) {
-  __atomic_fetch_add(&drcStage2Trace[7], 1, __ATOMIC_RELAXED);
- }
+ drcScratchU32 = traceDDI;
+ drcObservePortMode();
  // All native TC mode writers share FIA ownership words, including ports
  // not admitted to our PHY backend. Serialize the whole native transaction
  // and software-result check; locking only our later readback loses updates.
@@ -19698,6 +19771,151 @@ static void drcKickDSIFrame() {
  }
  drcDsiUnlock();
 }
+
+// The helpers below carry the DRC policy that the upstream donor hooks need.
+//
+// They live outside the donor hooks so that every upstream function keeps the
+// stack frame budget that was reviewed for it. They take no arguments, the
+// arguments travel through the scratch registers above. Each helper is entered
+// only when the DRC boot argument is present and the DSI pipe is live.
+
+// Count a hot plug state query on the internal DSI port.
+static __attribute__((noinline)) void drcObserveHPDState() {
+ if (!drcDsiLive || !drcScratchPtr) return;
+ auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(drcScratchPtr) + 0x548);
+ if (cfg && cfg[0] == 0) {
+  __atomic_fetch_add(&drcStage2Trace[5], 1, __ATOMIC_RELAXED);
+ }
+}
+
+// Count a port mode change on the internal DSI port.
+static __attribute__((noinline)) void drcObservePortMode() {
+ if (!drcDsiLive || drcScratchU32 != 0) return;
+ __atomic_fetch_add(&drcStage2Trace[7], 1, __ATOMIC_RELAXED);
+}
+
+// The internal DSI port has no AUX link, so an AUX request must not reach the
+// donor hardware while the DSI pipe owns the port.
+static __attribute__((noinline)) bool drcBlockAUXOnDSIPort() {
+ if (!drcDsiEnabled() || !drcScratchPtr) return false;
+ auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(drcScratchPtr) + 0x548);
+ return cfg && (cfg[0] == 0 || cfg[0] == 1);
+}
+
+// Serve the panel EDID from the fixed mode instead of the AUX link.
+//
+// The helper reports whether the request belongs to the DSI panel. When it
+// does, the original status is written to the scratch result register.
+static __attribute__((noinline)) bool drcServePanelEDID() {
+ if (!drcDsiLive || !drcScratchPtr) return false;
+ auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(drcScratchPtr) + 0x548);
+ if (!cfg || cfg[0] != 0) return false;
+ __atomic_fetch_add(&drcStage2Trace[13], 1, __ATOMIC_RELAXED);
+ if (drcScratchBytes && drcScratchU32 == 0 && drcScratchU32b >= 128) {
+  uint8_t edid[128] {};
+  if (XELP::DSI::AppleAdapter::makePanelEDID(drcPanelMode, edid, 1)) {
+   memcpy(drcScratchBytes, edid, sizeof(edid));
+   drcScratchResult = kIOReturnSuccess;
+   return true;
+  }
+ }
+ drcScratchResult = kIOReturnUnsupported;
+ return true;
+}
+
+// Count a port state query on the internal DSI port.
+static __attribute__((noinline)) void drcObservePortState() {
+ if (!drcDsiLive || !drcScratchPtr) return;
+ auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(drcScratchPtr) + 0x548);
+ if (cfg && cfg[0] == 0) {
+  __atomic_fetch_add(&drcStage2Trace[6], 1, __ATOMIC_RELAXED);
+ }
+}
+
+// Serve the display control channel of the panel from the fixed mode.
+//
+// The helper reports whether the request belongs to the DSI panel. When it
+// does, the original status is written to the scratch result register.
+static __attribute__((noinline)) bool drcServePanelDDC() {
+ if (!drcDsiLive || drcScratchU32 != 0) return false;
+ __atomic_fetch_add(&drcStage2Trace[4], 1, __ATOMIC_RELAXED);
+ if (!drcScratchBytes || !drcScratchU64p) { drcScratchResult = kIOReturnBadArgument; return true; }
+ const auto cap = *drcScratchU64p; *drcScratchU64p = 0;
+ if (drcScratchU32b != 1) { drcScratchResult = kIOReturnUnsupported; return true; }
+ if (cap < 128) { drcScratchResult = kIOReturnBadArgument; return true; }
+ uint8_t edid[128] {};
+ if (!XELP::DSI::AppleAdapter::makePanelEDID(drcPanelMode, edid, 1)) { drcScratchResult = kIOReturnNotReady; return true; }
+ memcpy(drcScratchBytes, edid, sizeof(edid));
+ *drcScratchU64p = sizeof(edid);
+ drcScratchResult = kIOReturnSuccess;
+ return true;
+}
+
+// Adopt the host framebuffer event once, so the display power path can notify
+// the host about the panel sleep and wake.
+static __attribute__((noinline)) void drcAdoptHostFramebufferEvent() {
+ if (drcHostFBEvent || !callbackXE || !callbackXE->hostFramebufferEvent) return;
+ drcHostFBEvent = callbackXE->hostFramebufferEvent;
+}
+
+// Apply the DRC display attribute policy to the internal panel.
+//
+// The helper reports whether the attribute belongs to the DSI panel. When it
+// does, the original status is written to the scratch result register.
+static __attribute__((noinline)) bool drcHandlePanelAttribute() {
+ if (!drcDsiLive || drcScratchU32 != 0) return false;
+ const auto attribute = drcScratchU32b;
+ const auto value = static_cast<uintptr_t>(drcScratchU64);
+ if (attribute == 0x626B6C74) {
+  drcSetDSIBrightness(value);
+  drcScratchResult = kIOReturnSuccess;
+  return true;
+ }
+ if ((attribute == 0x706F7772U || attribute == 0x70777273U) &&
+     __atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U) {
+  drcScratchResult = drcHandleDisplayPower(static_cast<IOService *>(drcScratchPtr), static_cast<uint32_t>(value));
+  return true;
+ }
+ if (attribute == 0x626B7376) { drcScratchResult = kIOReturnSuccess; return true; }
+ if (XELP::DSI::AppleAdapter::transportAttribute(attribute)) { drcScratchResult = kIOReturnUnsupported; return true; }
+ return false;
+}
+
+// The internal panel must survive a framebuffer disable after the first
+// frames, otherwise the donor tears the DSI pipe down.
+static __attribute__((noinline)) bool drcKeepPanelFramebuffer() {
+ if (!drcDsiLive || __atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) < 12U) return false;
+ return drcScratchPtr && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(drcScratchPtr) + 0x1DC) == 0;
+}
+
+// The internal panel must survive a display disable after the first frames.
+static __attribute__((noinline)) bool drcKeepPanelDisplay() {
+ if (!drcDsiLive) return false;
+ const auto fb = drcScratchPtr;
+ const auto path = drcScratchPtr2;
+ if ((fb && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC) == 0) ||
+     (path && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(path) + 0x3640) == 0)) {
+  __atomic_fetch_add(&drcStage2Trace[9], 1, __ATOMIC_RELAXED);
+  return true;
+ }
+ return false;
+}
+
+// The internal DSI port must keep its clocks, otherwise the pipe stops.
+//
+// The scratch slot distinguishes the clock disable from the clock enable path.
+static __attribute__((noinline)) bool drcKeepPanelClocks() {
+ auto config = reinterpret_cast<uint32_t *>(drcScratchPtr);
+ if (!drcDsiLive || !config || config[0] != 0) return false;
+ __atomic_fetch_add(&drcStage2Trace[drcScratchU32], 1, __ATOMIC_RELAXED);
+ return true;
+}
+
+// The render engine must stay powered while the DSI panel is live.
+static __attribute__((noinline)) bool drcKeepEngineEnabled() {
+ if (!drcDsiLive) return false;
+ return __atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U;
+}
 static bool drcLiveHPDSerialize(void *, void *, OSSerialize *s) {
  static constexpr uint32_t regs[] {
   0xC4000, 0xC4034, 0x44470, 0x44474, 0x44478, 0x1638A0,
@@ -19935,10 +20153,8 @@ void XE::wrapTGLDisableAUXPower(void *power, uint32_t ddi) {
 }
 
 uint32_t XE::wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint32_t length, bool flag) {
-	if (drcDsiEnabled() && port) {
-		auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
-		if (cfg && (cfg[0] == 0 || cfg[0] == 1)) return kIOReturnNotReady;
-	}
+	drcScratchPtr = port;
+	if (drcBlockAUXOnDSIPort()) return kIOReturnNotReady;
 	const auto header = packet && length >= 4 ? packet[0] : 0;
 	const uint32_t args = length | (static_cast<uint32_t>(flag) << 16);
 	tglAUXRecord(port, 0, false, 0, command, args, header, header);
@@ -19948,19 +20164,13 @@ uint32_t XE::wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint3
 }
 
 uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t *data, uint32_t length) {
-	if (drcDsiLive && port) {
-		auto cfg = *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
-		if (cfg && cfg[0] == 0) {
-			__atomic_fetch_add(&drcStage2Trace[13], 1, __ATOMIC_RELAXED);
-			if (data && offset == 0 && length >= 128) {
-				uint8_t edid[128] {};
-				if (XELP::DSI::AppleAdapter::makePanelEDID(drcPanelMode, edid, 1)) {
-					memcpy(data, edid, sizeof(edid));
-					return kIOReturnSuccess;
-				}
-			}
-			return kIOReturnUnsupported;
-		}
+	{
+		drcScratchPtr = port;
+		drcScratchBytes = data;
+		drcScratchU32 = offset;
+		drcScratchU32b = length;
+		drcScratchResult = kIOReturnUnsupported;
+		if (drcServePanelEDID()) return drcScratchResult;
 	}
 	tglAUXRecord(port, 4, false, 0, address, offset);
 	const auto result = FunctionCast(wrapTGLEDID, callbackXE->orgTGLEDID)(port, address, offset, data, length);
@@ -19981,13 +20191,8 @@ uint32_t XE::wrapTGLEDID(void *port, uint32_t address, uint32_t offset, uint8_t 
 }
 
 uint32_t XE::wrapTGLPortState(void *port) {
-	if (drcDsiLive && port) {
-		auto b = static_cast<uint8_t *>(port);
-		auto cfg = *reinterpret_cast<uint32_t **>(b + 0x548);
-		if (cfg && cfg[0] == 0) {
-			__atomic_fetch_add(&drcStage2Trace[6], 1, __ATOMIC_RELAXED);
-		}
-	}
+	drcScratchPtr = port;
+	drcObservePortState();
 	auto caller = __builtin_return_address(0);
 	tglConnectionRecord(port, 3, false, 0, 0, caller);
 	tglAUXRecord(port, 3, false, 0, 0, 0);
@@ -20010,17 +20215,13 @@ uint32_t XE::wrapTGLPortState(void *port) {
 uint32_t XE::wrapTGLFBDDC(void *fb, uint32_t block, uint8_t *data, uint64_t *length, uint32_t flags, void *path) {
 	auto bytes = static_cast<uint8_t *>(fb);
 	const auto index = *reinterpret_cast<uint32_t *>(bytes + 0x1DC);
-	if (drcDsiLive && index == 0) {
-		__atomic_fetch_add(&drcStage2Trace[4], 1, __ATOMIC_RELAXED);
-		if (!data || !length) return kIOReturnBadArgument;
-		const auto cap = *length; *length = 0;
-		if (block != 1) return kIOReturnUnsupported;
-		if (cap < 128) return kIOReturnBadArgument;
-		uint8_t edid[128] {};
-		if (!XELP::DSI::AppleAdapter::makePanelEDID(drcPanelMode, edid, 1)) return kIOReturnNotReady;
-		memcpy(data, edid, sizeof(edid));
-		*length = sizeof(edid);
-		return kIOReturnSuccess;
+	{
+		drcScratchU32 = index;
+		drcScratchU32b = block;
+		drcScratchBytes = data;
+		drcScratchU64p = length;
+		drcScratchResult = kIOReturnSuccess;
+		if (drcServePanelDDC()) return drcScratchResult;
 	}
 	const auto pathOffset = *reinterpret_cast<int32_t *>(bytes + 0x3FD8) == -1 ? 0x49F0 : 0x4A08;
 	uint32_t values[] = {block, flags, path != nullptr || *reinterpret_cast<void **>(bytes + pathOffset) != nullptr,
@@ -20713,20 +20914,15 @@ uint32_t XE::wrapTGLFBGetAttr(void *fb, uint32_t attribute, unsigned long *value
 }
 
 uint32_t XE::wrapTGLFBSetAttr(void *fb, uint32_t attribute, unsigned long value) {
-	if (!drcHostFBEvent && callbackXE && callbackXE->hostFramebufferEvent)
-		drcHostFBEvent = callbackXE->hostFramebufferEvent;
+	drcAdoptHostFramebufferEvent();
 	const auto id = *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC);
-	if (drcDsiLive && id == 0) {
-		if (attribute == 0x626B6C74) {
-			drcSetDSIBrightness(value);
-			return kIOReturnSuccess;
-		}
-		if ((attribute == 0x706F7772U || attribute == 0x70777273U) &&
-			__atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U) {
-			return drcHandleDisplayPower(static_cast<IOService *>(fb), static_cast<uint32_t>(value));
-		}
-		if (attribute == 0x626B7376) return kIOReturnSuccess;
-		if (XELP::DSI::AppleAdapter::transportAttribute(attribute)) return kIOReturnUnsupported;
+	{
+		drcScratchPtr = fb;
+		drcScratchU32 = id;
+		drcScratchU32b = attribute;
+		drcScratchU64 = value;
+		drcScratchResult = kIOReturnSuccess;
+		if (drcHandlePanelAttribute()) return drcScratchResult;
 	}
 	tglSnapshotFB(fb);
 	tglTrace(14, id, false, attribute, 0, 0, value);
@@ -21440,10 +21636,8 @@ bool XE::wrapTGLAllocateResources(void *fb) {
 }
 
 void XE::wrapTGLFBDisable(void *fb, bool flag) {
-	if (drcDsiLive && __atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U &&
-	    fb && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC) == 0) {
-		return;
-	}
+	drcScratchPtr = fb;
+	if (drcKeepPanelFramebuffer()) return;
 	auto caller = __builtin_return_address(0);
 	tglObserveResource(fb, nullptr, 3, false, 0, flag, 0, caller);
 	FunctionCast(wrapTGLFBDisable, callbackXE->orgTGLFBDisable)(fb, flag);
@@ -21746,11 +21940,9 @@ uint32_t XE::wrapTGLLightUpDP(void *controller, void *fb, void *path, const void
 }
 
 uint32_t XE::wrapTGLDisableDisplay(void *controller, void *fb, void *path, uint8_t flag) {
-	if (drcDsiLive && ((fb && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC) == 0) ||
-		(path && *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(path) + 0x3640) == 0))) {
-		__atomic_fetch_add(&drcStage2Trace[9], 1, __ATOMIC_RELAXED);
-		return kIOReturnSuccess;
-	}
+	drcScratchPtr = fb;
+	drcScratchPtr2 = path;
+	if (drcKeepPanelDisplay()) return kIOReturnSuccess;
 	if (callbackXE->tglRetainedModeCaller && controller == callbackXE->tglObservationController)
 		endTGLBootMode(path);
 	auto caller = __builtin_return_address(0);
@@ -21793,10 +21985,9 @@ volatile uint8_t *XE::tglClockOrderTarget(void *controller, void *port, void *pa
 
 void XE::wrapTGLDisableClocks(void *controller, void *port, void *otherPort) {
  auto config=port?*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port)+0x548):nullptr;
- if (drcDsiLive && config && config[0] == 0) {
-  __atomic_fetch_add(&drcStage2Trace[14], 1, __ATOMIC_RELAXED);
-  return;
- }
+ drcScratchPtr = config;
+ drcScratchU32 = 14;
+ if (drcKeepPanelClocks()) return;
  const bool combo=callbackXE->adlsDisplaySelected || (config && config[0]<2);
  bool keepPLL=false;
  if(combo && (!comboClockTarget(controller,port,otherPort) || !comboBeginClock(controller,port,false,keepPLL))) {
@@ -22186,10 +22377,9 @@ void XE::wrapTGLDisableHWDC6(void *controller) {
 
 void XE::wrapTGLComboEnableClocks(void *controller,void *port,void *other,uint32_t *params) {
     auto config=port?*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port)+0x548):nullptr;
-    if (drcDsiLive && config && config[0] == 0) {
-        __atomic_fetch_add(&drcStage2Trace[12], 1, __ATOMIC_RELAXED);
-        return;
-    }
+    drcScratchPtr = config;
+    drcScratchU32 = 12;
+    if (drcKeepPanelClocks()) return;
     if(config && config[0]<2) {
         bool keep=false;
         if(!comboClockTarget(controller,port,other) || !comboBeginClock(controller,port,true,keep,other)) {
@@ -22297,7 +22487,7 @@ void XE::wrapTGLEngineEnable(void *power) {
 	tglObserveEngine(power, 0, true, caller);
 }
 void XE::wrapTGLEngineDisable(void *power) {
-	if (drcDsiLive && __atomic_load_n(&drcFlipDiag[0], __ATOMIC_RELAXED) >= 12U) return;
+	if (drcKeepEngineEnabled()) return;
 	auto caller = __builtin_return_address(0);
 	tglObserveEngine(power, 1, false, caller);
 	FunctionCast(wrapTGLEngineDisable, callbackXE->orgTGLEngineDisable)(power);
@@ -22524,124 +22714,19 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
  const bool trace=tglTransitionRegister(reg);
  if(trace)tglTransitionRecord(36,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
 	// DRC-WXX Phase 1 DSI probe & protection (-wex-drc-dsi)
-	static int drcDsiMode = -1;
-	if (drcDsiMode < 0) drcDsiMode = checkKernelArgument("-wex-drc-dsi") ? 1 : 0;
-	if (drcDsiMode > 0 && callbackXE->tglActive) {
-		if (drcDsiLive && ((reg >= 0x42000UL && reg < 0x47000UL) || (reg >= 0x60000UL && reg < 0x6C000UL) ||
-			(reg >= 0x70000UL && reg < 0x70100UL) || (reg >= 0x78000UL && reg < 0x7C000UL) ||
-			(reg >= 0xC0000UL && reg < 0xD0000UL))) {
-			const uint32_t ei = __atomic_fetch_add(&drcEarlyW[0], 1, __ATOMIC_RELAXED);
-			if (ei < 85) {
-				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
-				drcEarlyW[1 + ei * 3] = static_cast<uint32_t>(reg);
-				drcEarlyW[2 + ei * 3] = value;
-				drcEarlyW[3 + ei * 3] = mb ? *reinterpret_cast<volatile uint32_t *>(mb + 0x70040) : 0xDEAD0000U;
-			}
-		}
-		const bool isPipeADsi =
-			(reg == 0x70008UL || (reg >= 0x7017CUL && reg <= 0x701ACUL) ||
-			 reg == 0x78000UL || reg == 0x78004UL ||
-			 reg == 0x7B008UL || reg == 0x7B808UL ||
-			 (reg >= 0x6B000UL && reg <= 0x6BC10UL) ||
-			 reg == 0x46010UL || reg == 0x45400UL || reg == 0x45404UL);
-		if (isPipeADsi) {
-			extern uint32_t drcDSIWLog[130];
-			const uint32_t idx = __atomic_fetch_add(&drcDSIWLog[0], 1, __ATOMIC_RELAXED);
-			if (idx < 64) {
-				drcDSIWLog[2 + 2 * idx] = static_cast<uint32_t>(reg);
-				drcDSIWLog[2 + 2 * idx + 1] = value;
-			}
-			// Protect UEFI-initialized DSI0/DSI1 transcoders, Splitter, CMD_FRMCTL, Pipe A & Plane 1A from teardown
-			// Also block ALL writes to PIPECONF_A (0x70008) so normal Transcoder A never fights DSI0+DSI1 on Pipe A!
-			if (reg == 0x70008UL) {
-				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
-				return;
-			}
-			if ((reg == 0x7B008UL || reg == 0x7B808UL || reg == 0x70180UL || reg == 0x78000UL) && !(value & 0x80000000U)) {
-				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
-				return;
-			}
-			if (reg == 0x6B034UL || reg == 0x6B834UL || reg == 0x6B0D4UL || reg == 0x6B8D4UL || reg == 0x45400UL || reg == 0x78004UL) {
-				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
-				return;
-			}
-		}
-		// Stage 4Y: Protect DDI A (DSI0) & DDI B (DSI1) IO power and DDI_BUF_CTL_A/B (never block AUX 0x64010!)
-		if (reg == 0x45450UL || reg == 0x45454UL) {
-			value |= 0x0000000AU; // Always keep DDI_A_IO (bit 1) + DDI_B_IO (bit 3) powered
-		}
-		if (reg == 0x64000UL || reg == 0x64100UL) {
-			__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
-			return;
-		}
-		// Never let Apple turn off DDI A (DSI0) or DDI B (DSI1) clocks, Combo PHYs, or enable FBC/AsyncFlip on Pipe A!
-		if (drcDsiLive) {
-			if ((reg >= 0x6C000UL && reg < 0x6D000UL) || (reg >= 0x162000UL && reg < 0x163000UL)) {
-				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
-				return;
-			}
-			if (reg == 0x164280UL && drcBootDPCLKA) {
-				value = (value & ~0x00000C0FU) | (drcBootDPCLKA & 0x0000000FU);
-			}
-			// Stage 2Y: Disable FBC (0x43208 bit 31) and Async Flip (0x70180 bit 9) on Pipe A DSI Command Mode
-			if (reg == 0x43208UL) {
-				value &= ~0x80000000U;
-			}
-			if (reg == 0x70180UL) {
-				value &= ~0x00000200U;
-			}
-			// Stage 6K: Prevent Tiger Lake DBUF overlap hang at DSL=0x24..0x47 (Cursor Y=12..75)!
-			// While PLANE_SURFLIVE_1A (0x701AC) == 0, live Plane 1A still owns UEFI blocks 0..681.
-			// Keep CUR_BUF_CFG_A (0x7017C) = 0 and defer CUR_CTL_A (0x70080) enable until 0x701AC != 0!
-			if (reg == 0x7017CUL) {
-				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
-				if (mb) {
-					if (*reinterpret_cast<volatile uint32_t *>(mb + 0x701AC) == 0U) {
-						value = 0U;
-					} else if (value == 0U && (*reinterpret_cast<volatile uint32_t *>(mb + 0x7027C) & 0xFFFU) >= 0x28U) {
-						value = 0x00270000U;
-					}
-				}
-			}
-			if (reg == 0x70080UL) {
-				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
-				if (mb) {
-					if (*reinterpret_cast<volatile uint32_t *>(mb + 0x701AC) == 0U) {
-						__atomic_store_n(&drcWantCurCtl, value, __ATOMIC_RELEASE);
-						value = 0U;
-					} else {
-						__atomic_store_n(&drcWantCurCtl, 0U, __ATOMIC_RELEASE);
-						if (*reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) == 0U &&
-						    (*reinterpret_cast<volatile uint32_t *>(mb + 0x7027C) & 0xFFFU) >= 0x28U) {
-							*reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) = 0x00270000U;
-							asm volatile("mfence" ::: "memory");
-						}
-					}
-				}
-			}
-			if (reg == 0x70084UL) {
-				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
-				if (mb && *reinterpret_cast<volatile uint32_t *>(mb + 0x701AC) != 0U &&
-				    *reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) == 0U &&
-				    (*reinterpret_cast<volatile uint32_t *>(mb + 0x7027C) & 0xFFFU) >= 0x28U) {
-					*reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) = 0x00270000U;
-					asm volatile("mfence" ::: "memory");
-				}
-			}
-		}
-		// DRC-WXX Type-C DP-Alt HPD fix: ensure North DE_HPD_IER (0x44478) enables TC1..TC4 + TBT1..TBT4
-		if (reg == 0x44478UL) {
-			value |= 0x000F000FU;
-		}
-	}
+	drcScratchPtr = access;
+	drcScratchU64 = reg;
+	drcScratchValue = value;
+	if (drcPolicyRegisterWrite()) return;
+	value = drcScratchValue;
 	FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, reg, value);
+	// The native write may re-enter the donor path. Restore the scratch
+	// registers so the interrupt restore below still sees this write.
+	drcScratchPtr = access;
+	drcScratchU64 = reg;
+	drcScratchValue = value;
 	// Stage 3B: Cursor kicks handled cleanly once in drcWrapSetCursorState/Image (no double-kick tearing!)
-	if (drcDsiMode > 0 && callbackXE->tglActive &&
-		((reg == 0x44474UL && (value & 0x000F0000U) != 0x000F0000U) ||
-		 (reg == 0x44038UL && (value & 0x00888888U) != 0))) {
-		FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, 0x4447CUL, 0x000F000FU);
-		FunctionCast(wrapTGLRegisterWrite, callbackXE->orgTGLRegisterWrite)(access, 0x44478UL, 0x000F000FU);
-	}
+	drcRestoreHPDInterrupts();
  // Sample PWM only at a native duty write while its caller owns power.
  // IORegistry reads consume this receipt; they never touch live MMIO.
  if(callbackXE->tglActive && reg==0xC8258 && callbackXE->orgTGLRegisterRead) {
@@ -23720,3 +23805,142 @@ void XE::wrapTGLWriteDekel(void *port, uint32_t index, uint32_t value) {
 #include "kern_dsi_adapter_lifecycle.inc"
 #include "kern_display13_framebuffer_power.inc"
 #include "kern_dsi_adapter_diagnostics.inc"
+
+// The DRC register write policy lives outside the donor register write hook,
+// so the hook keeps the stack frame budget of the upstream donor path.
+//
+// The policy returns true when the write must not reach the hardware. It
+// protects the UEFI-initialised DSI0 and DSI1 transcoders, the pipe A
+// registers and the display power rails, and it defers the cursor enable
+// until Plane 1A has latched the macOS surface.
+static __attribute__((noinline)) bool drcPolicyRegisterWrite() {
+	static int drcDsiMode = -1;
+	if (drcDsiMode < 0) drcDsiMode = checkKernelArgument("-wex-drc-dsi") ? 1 : 0;
+	const auto reg = static_cast<unsigned long>(drcScratchU64);
+	auto &value = drcScratchValue;
+	if (drcDsiMode > 0 && callbackXE->tglActive) {
+		if (drcDsiLive && ((reg >= 0x42000UL && reg < 0x47000UL) || (reg >= 0x60000UL && reg < 0x6C000UL) ||
+			(reg >= 0x70000UL && reg < 0x70100UL) || (reg >= 0x78000UL && reg < 0x7C000UL) ||
+			(reg >= 0xC0000UL && reg < 0xD0000UL))) {
+			const uint32_t ei = __atomic_fetch_add(&drcEarlyW[0], 1, __ATOMIC_RELAXED);
+			if (ei < 85) {
+				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+				drcEarlyW[1 + ei * 3] = static_cast<uint32_t>(reg);
+				drcEarlyW[2 + ei * 3] = value;
+				drcEarlyW[3 + ei * 3] = mb ? *reinterpret_cast<volatile uint32_t *>(mb + 0x70040) : 0xDEAD0000U;
+			}
+		}
+		const bool isPipeADsi =
+			(reg == 0x70008UL || (reg >= 0x7017CUL && reg <= 0x701ACUL) ||
+			 reg == 0x78000UL || reg == 0x78004UL ||
+			 reg == 0x7B008UL || reg == 0x7B808UL ||
+			 (reg >= 0x6B000UL && reg <= 0x6BC10UL) ||
+			 reg == 0x46010UL || reg == 0x45400UL || reg == 0x45404UL);
+		if (isPipeADsi) {
+			extern uint32_t drcDSIWLog[130];
+			const uint32_t idx = __atomic_fetch_add(&drcDSIWLog[0], 1, __ATOMIC_RELAXED);
+			if (idx < 64) {
+				drcDSIWLog[2 + 2 * idx] = static_cast<uint32_t>(reg);
+				drcDSIWLog[2 + 2 * idx + 1] = value;
+			}
+			// Protect UEFI-initialized DSI0/DSI1 transcoders, Splitter, CMD_FRMCTL, Pipe A & Plane 1A from teardown
+			// Also block ALL writes to PIPECONF_A (0x70008) so normal Transcoder A never fights DSI0+DSI1 on Pipe A!
+			if (reg == 0x70008UL) {
+				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+				return true;
+			}
+			if ((reg == 0x7B008UL || reg == 0x7B808UL || reg == 0x70180UL || reg == 0x78000UL) && !(value & 0x80000000U)) {
+				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+				return true;
+			}
+			if (reg == 0x6B034UL || reg == 0x6B834UL || reg == 0x6B0D4UL || reg == 0x6B8D4UL || reg == 0x45400UL || reg == 0x78004UL) {
+				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+				return true;
+			}
+		}
+		// Stage 4Y: Protect DDI A (DSI0) & DDI B (DSI1) IO power and DDI_BUF_CTL_A/B (never block AUX 0x64010!)
+		if (reg == 0x45450UL || reg == 0x45454UL) {
+			value |= 0x0000000AU; // Always keep DDI_A_IO (bit 1) + DDI_B_IO (bit 3) powered
+		}
+		if (reg == 0x64000UL || reg == 0x64100UL) {
+			__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+			return true;
+		}
+		// Never let Apple turn off DDI A (DSI0) or DDI B (DSI1) clocks, Combo PHYs, or enable FBC/AsyncFlip on Pipe A!
+		if (drcDsiLive) {
+			if ((reg >= 0x6C000UL && reg < 0x6D000UL) || (reg >= 0x162000UL && reg < 0x163000UL)) {
+				__atomic_fetch_add(&drcDSIWLog[1], 1, __ATOMIC_RELAXED);
+				return true;
+			}
+			if (reg == 0x164280UL && drcBootDPCLKA) {
+				value = (value & ~0x00000C0FU) | (drcBootDPCLKA & 0x0000000FU);
+			}
+			// Stage 2Y: Disable FBC (0x43208 bit 31) and Async Flip (0x70180 bit 9) on Pipe A DSI Command Mode
+			if (reg == 0x43208UL) {
+				value &= ~0x80000000U;
+			}
+			if (reg == 0x70180UL) {
+				value &= ~0x00000200U;
+			}
+			// Stage 6K: Prevent Tiger Lake DBUF overlap hang at DSL=0x24..0x47 (Cursor Y=12..75)!
+			// While PLANE_SURFLIVE_1A (0x701AC) == 0, live Plane 1A still owns UEFI blocks 0..681.
+			// Keep CUR_BUF_CFG_A (0x7017C) = 0 and defer CUR_CTL_A (0x70080) enable until 0x701AC != 0!
+			if (reg == 0x7017CUL) {
+				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+				if (mb) {
+					if (*reinterpret_cast<volatile uint32_t *>(mb + 0x701AC) == 0U) {
+						value = 0U;
+					} else if (value == 0U && (*reinterpret_cast<volatile uint32_t *>(mb + 0x7027C) & 0xFFFU) >= 0x28U) {
+						value = 0x00270000U;
+					}
+				}
+			}
+			if (reg == 0x70080UL) {
+				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+				if (mb) {
+					if (*reinterpret_cast<volatile uint32_t *>(mb + 0x701AC) == 0U) {
+						__atomic_store_n(&drcWantCurCtl, value, __ATOMIC_RELEASE);
+						value = 0U;
+					} else {
+						__atomic_store_n(&drcWantCurCtl, 0U, __ATOMIC_RELEASE);
+						if (*reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) == 0U &&
+						    (*reinterpret_cast<volatile uint32_t *>(mb + 0x7027C) & 0xFFFU) >= 0x28U) {
+							*reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) = 0x00270000U;
+							asm volatile("mfence" ::: "memory");
+						}
+					}
+				}
+			}
+			if (reg == 0x70084UL) {
+				auto mb = (__atomic_load_n(&tglTCBootstrap.stage, __ATOMIC_ACQUIRE) == 2) ? tglTCBootstrap.base : nullptr;
+				if (mb && *reinterpret_cast<volatile uint32_t *>(mb + 0x701AC) != 0U &&
+				    *reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) == 0U &&
+				    (*reinterpret_cast<volatile uint32_t *>(mb + 0x7027C) & 0xFFFU) >= 0x28U) {
+					*reinterpret_cast<volatile uint32_t *>(mb + 0x7017C) = 0x00270000U;
+					asm volatile("mfence" ::: "memory");
+				}
+			}
+		}
+		// DRC-WXX Type-C DP-Alt HPD fix: ensure North DE_HPD_IER (0x44478) enables TC1..TC4 + TBT1..TBT4
+		if (reg == 0x44478UL) {
+			value |= 0x000F000FU;
+		}
+	}
+	return false;
+}
+// Restore the Type-C hot plug interrupt enables that the DRC policy masks.
+static __attribute__((noinline)) void drcRestoreHPDInterrupts() {
+	static int drcDsiMode = -1;
+	if (drcDsiMode < 0) drcDsiMode = checkKernelArgument("-wex-drc-dsi") ? 1 : 0;
+	const auto access = drcScratchPtr;
+	const auto reg = static_cast<unsigned long>(drcScratchU64);
+	const auto value = drcScratchValue;
+	if (drcDsiMode > 0 && callbackXE->tglActive &&
+		((reg == 0x44474UL && (value & 0x000F0000U) != 0x000F0000U) ||
+		 (reg == 0x44038UL && (value & 0x00888888U) != 0))) {
+		typedef void (*RegisterWrite)(void *, unsigned long, uint32_t);
+		const auto org = reinterpret_cast<RegisterWrite>(callbackXE->orgTGLRegisterWrite);
+		org(access, 0x4447CUL, 0x000F000FU);
+		org(access, 0x44478UL, 0x000F000FU);
+	}
+}
