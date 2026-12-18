@@ -36,8 +36,11 @@ def main():
     body = '\n'.join([
         extract(source, r'#define DRC_TOUCH_MAX_X \d+'),
         extract(source, r'#define DRC_TOUCH_MAX_Y \d+'),
-        extract(source, r'struct DRCItem \{.*?\};'),
-        extract(source, r'struct DRCPanelInfo \{.*?\};'),
+        # The struct bodies are closed on their own line. A member with a
+        # default initialiser carries a '};' of its own, so the closing
+        # brace has to be anchored to the start of a line.
+        extract(source, r'struct DRCItem \{.*?\n\};'),
+        extract(source, r'struct DRCPanelInfo \{.*?\n\};'),
         extract(source, r'static size_t drcItemValueSize\(uint8_t prefix\) \{.*?\n\}'),
         extract(source, r'static bool drcParseItem\(const uint8_t \*buf, size_t len, size_t off, DRCItem &item\) \{.*?\n\}'),
         extract(source, r'static DRCPanelInfo drcSurveyDescriptor\(const uint8_t \*buf, size_t len\) \{.*?\n\}'),

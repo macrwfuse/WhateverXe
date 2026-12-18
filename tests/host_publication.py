@@ -32,6 +32,10 @@ size_t hostFunctionExtent(uintptr_t,uintptr_t,size_t){return 0;}
 using mach_vm_address_t=uintptr_t;
 void clock_get_uptime(uint64_t *value){*value=0;}
 struct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;}void setProperty(const char*,bool){}void setProperty(const char*,const void*,size_t){}};
+// The DRC host routes are registered by their own entry point in the
+// production build. This replay exercises the host admission only, so the
+// entry point is an inert stub here.
+void drcRegisterHostKexts() {}
 std::vector<int> events;bool publish=true,published=false;uint32_t identity=0x9a498086;uint8_t revision=0;
 struct Object {virtual ~Object()=default;};
 struct OSData:Object {uint32_t value=0;void *getBytesNoCopy(){return &value;}size_t getLength(){return 4;}};
