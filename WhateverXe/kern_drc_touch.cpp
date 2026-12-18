@@ -20,6 +20,10 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
+// IOService::getPlatform() returns an IOPlatformExpert. The full class
+// definition is needed to attach a nub to it, the forward declaration in
+// IOService.h is not enough.
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
