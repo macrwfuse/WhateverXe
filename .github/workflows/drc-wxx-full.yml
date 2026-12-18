@@ -56,20 +56,28 @@ jobs:
           # The upstream project requires a fully resolved kext binary. An
           # unresolved ___cxa_atexit makes OpenCore refuse the injection with
           # a RIP-relative overflow, so the build fails when it is present.
-          unresolved=$(xcrun nm -u build/RELEASE/WhateverXe.kext/Contents/MacOS/WhateverXe)
-          echo "$unresolved"
-          if echo "$unresolved" | grep -q '___cxa_atexit'; then
+          # The listing goes into a file first. A pipeline with grep -q
+          # closes the pipe at the first match, which makes nm fail with a
+          # broken pipe, and pipefail turns that into a failed step.
+          xcrun nm -u build/RELEASE/WhateverXe.kext/Contents/MacOS/WhateverXe > build/RELEASE/unresolved.txt
+          cat build/RELEASE/unresolved.txt
+          if grep -q '___cxa_atexit' build/RELEASE/unresolved.txt; then
             echo "::error::unresolved ___cxa_atexit in the built kext"
             exit 1
           fi
-          if echo "$unresolved" | grep -qE '___cxa_(pure_virtual|guard_acquire|guard_release|throw)'; then
+          if grep -qE '___cxa_(pure_virtual|guard_acquire|guard_release|throw)' build/RELEASE/unresolved.txt; then
             echo "::error::unresolved C++ runtime symbol in the built kext"
             exit 1
           fi
       - name: Verify the touch module is linked in
         shell: bash
         run: |
-          nm build/RELEASE/WhateverXe.kext/Contents/MacOS/WhateverXe | grep -q 'DRCTouch' \
+          # The symbol listing is read into a file first. A pipeline with
+          # grep -q closes the pipe at the first match, which makes nm fail
+          # with a broken pipe once the listing is larger than the pipe
+          # buffer.
+          nm build/RELEASE/WhateverXe.kext/Contents/MacOS/WhateverXe > build/RELEASE/symbols.txt
+          grep -q 'DRCTouch' build/RELEASE/symbols.txt \
             || { echo "::error::DRC touch module is not present in the binary"; exit 1; }
       - name: Verify the IOHIDFamily routes are owned once
         shell: bash
