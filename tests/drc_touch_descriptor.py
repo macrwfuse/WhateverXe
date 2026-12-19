@@ -41,6 +41,7 @@ def main():
     body = '\n'.join([
         extract(source, r'#define DRC_TOUCH_MAX_X \d+'),
         extract(source, r'#define DRC_TOUCH_MAX_Y \d+'),
+        extract(source, r'#define DRC_TOUCH_UNITS_PER_PIXEL \d+'),
         extract(source, r'#define DRC_PANEL_TIP \S+'),
         extract(source, r'#define DRC_PAD_TIP \S+'),
         # The struct bodies are closed on their own line. A member with a
@@ -49,6 +50,8 @@ def main():
         extract(source, r'struct DRCItem \{.*?\n\};'),
         extract(source, r'struct DRCPanelInfo \{.*?\n\};'),
         extract(source, r'static size_t drcItemValueSize\(uint8_t prefix\) \{.*?\n\}'),
+        extract(source, r'struct DRCPanelDelta \{.*?\n\};'),
+        extract(source, r'static DRCPanelDelta drcPanelDisplacement\(.*?\n\}'),
         extract(source, r'static bool drcParseItem\(const uint8_t \*buf, size_t len, size_t off, DRCItem &item\) \{.*?\n\}'),
         extract(source, r'static DRCPanelInfo drcSurveyDescriptor\(const uint8_t \*buf, size_t len\) \{.*?\n\}'),
         extract(source, r'static uint32_t drcInputBits\(const uint8_t \*buf, size_t len\) \{.*?\n\}'),
@@ -220,6 +223,96 @@ int main() {
 	assert(extended[kHeadroom + 0] == 0x05 && extended[kHeadroom + 1] == 0x01); // Usage Page (Generic Desktop)
 	assert(extended[kHeadroom + 2] == 0x09 && extended[kHeadroom + 3] == 0x02); // Usage (Mouse)
 	assert(extended[kHeadroom + 4] == 0xA1 && extended[kHeadroom + 5] == 0x01); // Collection (Application)
+
+	// The mouse axes must be relative.
+	//
+	// A pointer is driven by displacement. A mouse collection whose axes are
+	// absolute is accepted by the system and produces no movement at all, so
+	// the frames would arrive and the pointer would stay still. The axes
+	// carry the relative flag and a signed range, so a negative displacement
+	// is representable.
+	{
+		size_t rid = 0;
+		size_t pendingUsage = 0;
+		bool pendingUsageValid = false;
+		int32_t logMin = 0;
+		int32_t logMax = 0;
+		bool seenMin = false;
+		bool seenMax = false;
+		// The flags of the X axis and of the Y axis.
+		uint32_t axisX = 0;
+		uint32_t axisY = 0;
+		bool haveX = false;
+		bool haveY = false;
+		const uint8_t *b = extended.data() + kHeadroom;
+		// The scan stops where the mouse collection ends. The original
+		// descriptor that follows carries logical ranges of its own, and
+		// they would overwrite the ones of the mouse collection.
+		size_t depth = 0;
+		for (size_t i = 0; i < newLen; ) {
+			const uint8_t p = b[i];
+			if (p == 0xFE) {
+				i += 2 + b[i + 1];
+				continue;
+			}
+			const size_t sz = (p & 3) == 0 ? 0 : ((p & 3) == 1 ? 1 : ((p & 3) == 2 ? 2 : 4));
+			const uint8_t type = (p >> 2) & 3;
+			const uint8_t tag = p >> 4;
+			uint32_t value = 0;
+			for (size_t k = 0; k < sz; ++k)
+				value |= static_cast<uint32_t>(b[i + 1 + k]) << (8 * k);
+			if (type == 0 && tag == 10)
+				++depth;
+			else if (type == 0 && tag == 12) {
+				--depth;
+				if (depth == 0)
+					break;
+			}
+			if (type == 1) {
+				if (tag == 8)
+					rid = value;
+				else if (tag == 2) { // Logical Maximum
+					// A one or two byte logical value is signed.
+					logMax = sz == 1 ? static_cast<int32_t>(static_cast<int8_t>(value))
+						: sz == 2 ? static_cast<int32_t>(static_cast<int16_t>(value))
+						: static_cast<int32_t>(value);
+					seenMax = true;
+				} else if (tag == 1) { // Logical Minimum
+					logMin = sz == 1 ? static_cast<int32_t>(static_cast<int8_t>(value))
+						: sz == 2 ? static_cast<int32_t>(static_cast<int16_t>(value))
+						: static_cast<int32_t>(value);
+					seenMin = true;
+				}
+			} else if (type == 2 && tag == 0) { // Local Usage
+				pendingUsage = value;
+				pendingUsageValid = true;
+			} else if (type == 0 && tag == 8 && rid == drcTouchMouseRID) {
+				// The axes are the items that carry the usage of X or of Y.
+				if (pendingUsageValid && pendingUsage == 0x30) {
+					axisX = value;
+					haveX = true;
+				} else if (pendingUsageValid && pendingUsage == 0x31) {
+					axisY = value;
+					haveY = true;
+				}
+			}
+			i += 1 + sz;
+		}
+		assert(haveX && haveY);
+		// The axes must be relative. 0x06 is Data, Var, Rel, the relative
+		// bit is bit 2. An absolute axis produces no pointer movement, the
+		// frames would arrive and the pointer would stay still.
+		auto isRelative = [](uint32_t flags) {
+			return (flags & 0x04) != 0 && (flags & 0x08) == 0;
+		};
+		assert(isRelative(axisX));
+		assert(isRelative(axisY));
+		// The axes carry a signed range, so a negative displacement is
+		// representable.
+		assert(seenMin && seenMax);
+		assert(logMin < 0);
+		assert(logMax > 0);
+	}
 
 	// The mouse collection must be closed before the original descriptor
 	// starts, the padding of the mouse report belongs to the mouse
@@ -439,6 +532,100 @@ int main() {
 	// tip switch is bit 1 there.
 	assert(DRC_PAD_TIP == 0x02);
 	assert(DRC_PANEL_TIP == 0x01);
+
+	// The displacement of the panel is turned into the displacement of the
+	// pointer.
+	//
+	// The panel reports absolute positions, the mouse reports displacement.
+	// The first frame of a contact anchors the pointer, so the pointer does
+	// not jump to the position of the finger. The panel grid is ten units
+	// per pixel.
+	{
+		int accumX = 0;
+		int accumY = 0;
+		int prevX = 0;
+		int prevY = 0;
+		bool tracking = false;
+
+		// The first frame of a contact carries no displacement.
+		auto d = drcPanelDisplacement(1000, 2000, accumX, accumY, prevX, prevY, tracking);
+		assert(!d.moved);
+		assert(d.dx == 0 && d.dy == 0);
+		tracking = true;
+
+		// A movement of one hundred panel units is ten pixels.
+		d = drcPanelDisplacement(1100, 2000, accumX, accumY, prevX, prevY, tracking);
+		assert(d.moved);
+		assert(d.dx == 10);
+		assert(d.dy == 0);
+
+		// A movement to the left and upwards carries a negative
+		// displacement.
+		d = drcPanelDisplacement(1000, 1900, accumX, accumY, prevX, prevY, tracking);
+		assert(d.moved);
+		assert(d.dx == -10);
+		assert(d.dy == -10);
+
+		// A movement that is smaller than a pixel is kept in the
+		// accumulator, so a slow movement is not lost.
+		d = drcPanelDisplacement(1005, 1900, accumX, accumY, prevX, prevY, tracking);
+		assert(!d.moved);
+		assert(d.dx == 0 && d.dy == 0);
+		// The remainder is carried, so the next movement of five units
+		// completes the pixel. Without the carry the movement would be
+		// lost and the pointer would drift away from the finger.
+		d = drcPanelDisplacement(1010, 1900, accumX, accumY, prevX, prevY, tracking);
+		assert(d.moved);
+		assert(d.dx == 1);
+		assert(accumX == 0);
+
+		// A movement that leaves a remainder keeps it. A movement of twelve
+		// units is one pixel and two units over, the two units are kept and
+		// they complete the next pixel together with eight more units.
+		//
+		// Without the remainder the pointer would lose two units on every
+		// step and it would drift away from the finger.
+		accumX = 0;
+		accumY = 0;
+		prevX = 5000;
+		prevY = 5000;
+		tracking = true;
+		d = drcPanelDisplacement(5012, 5000, accumX, accumY, prevX, prevY, tracking);
+		assert(d.moved);
+		assert(d.dx == 1);
+		assert(accumX == 2);
+		d = drcPanelDisplacement(5020, 5000, accumX, accumY, prevX, prevY, tracking);
+		assert(d.moved);
+		assert(d.dx == 1);
+		assert(accumX == 0);
+
+		// Ten movements of one unit each move the pointer by one pixel.
+		accumX = 0;
+		accumY = 0;
+		prevX = 5000;
+		prevY = 5000;
+		tracking = true;
+		int moved = 0;
+		for (int k = 1; k <= 10; ++k) {
+			d = drcPanelDisplacement(5000 + k, 5000, accumX, accumY, prevX, prevY, tracking);
+			if (d.moved) {
+				++moved;
+				assert(d.dx == 1);
+			}
+		}
+		assert(moved == 1);
+
+		// A jump of more than a tenth of the panel is not a movement.
+		const int beforeX = accumX;
+		d = drcPanelDisplacement(20000, 2000, accumX, accumY, prevX, prevY, tracking);
+		assert(!d.moved);
+		assert(accumX == beforeX);
+
+		// The whole width of the panel is 2560 pixels, so a movement across
+		// it is the width of the display.
+		assert(DRC_TOUCH_MAX_X / DRC_TOUCH_UNITS_PER_PIXEL == 2560);
+		assert(DRC_TOUCH_MAX_Y / DRC_TOUCH_UNITS_PER_PIXEL == 1600);
+	}
 
 	printf("PASS magnet input suite descriptor repair\n");
 	return 0;

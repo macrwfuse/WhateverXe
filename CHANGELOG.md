@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.8
+
+Use with WhateverXe Graphics 0.4.5.
+
+This release is the WhateverXe 0.8.7 baseline with the touch panel of the
+magnet input suite repaired further. It is intended for the Huawei MateBook
+E 2022.
+
+### Fixed
+
+- Fix the touch panel of the magnet input suite not driving the pointer. The synthesised mouse report declared its axes as absolute, and a pointer is driven by displacement, so the system accepted the frames without producing any movement. The axes are relative now, and the movement of the finger is converted into the displacement of the pointer.
+- Fix the touch panel of the magnet input suite clicking on every frame of a contact instead of once. The button is pressed when a contact starts and released when it ends, which turns a tap into a click and a movement into a drag.
+- Fix the report descriptor of the touch panel of the magnet input suite being published unchanged as the ReportDescriptor property of the device, so a consumer that reads the property saw the original descriptor without the mouse collection.
+- Fix the touch panel of the magnet input suite not scrolling with two fingers after a single finger contact, because the accumulated scroll was not reset when the contacts lifted.
+
 ## 0.8.7
 
 Use with WhateverXe Graphics 0.4.5.
