@@ -62,6 +62,14 @@ def main():
         extract(source, r'static uint32_t drcPatchLogicalMax\(.*?\n\}'),
         extract(source, r'static uint32_t drcPatchTrackpadMouse\(.*?\n\}'),
     ])
+    # The absolute pointer and the report hot path are report-side behaviour,
+    # not descriptor builders, so their contracts are source-level assertions.
+    assert 'class DRCAbsolutePointer : public IOHIDEventService' in source
+    assert 'dispatchAbsolutePointerEvent(at, x, y, bounds, btn, true, 0, 0, 255,' in source
+    assert 'kHIDDispatchOptionPointerNoAcceleration | kHIDDispatchOptionPointerAffixToScreen' in source
+    assert 'PE_parse_boot_argn("-wex-drc-panel-relative"' in source
+    assert 'drcCachedRole(dev) != kDRCRolePanel' in source
+    assert 'drcCachedRole(dev) != kDRCRolePad' in source
     code = r'''
 #include <cassert>
 #include <cstdint>

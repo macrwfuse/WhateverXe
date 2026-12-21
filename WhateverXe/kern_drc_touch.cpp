@@ -21,6 +21,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
+#include <IOKit/hid/IOHIDEventService.h>
+#include <IOKit/hidsystem/IOHIDSystem.h>
 // IOService::getPlatform() returns an IOPlatformExpert. The full class
 // definition is needed to attach a nub to it, the forward declaration in
 // IOService.h is not enough.
@@ -30,9 +32,11 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <pexpert/pexpert.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSString.h>
 #include <mach/clock.h>
+#include <libkern/libkern.h>
 #include <string.h>
 
 // Device identifiers of the magnet keyboard / touchpad / touch panel combo.
@@ -90,7 +94,8 @@
 // [23]=coordClamped [24]=foreignRejected [25]=panelDeviceSeen
 // [26]=lastDeltaX [27]=lastDeltaY [28]=lastButton [29]=tracking
 // [30]=primaryUsage [31]=primaryUsagePage
-static uint32_t drcTouchDiag[32] {};
+// [32]=absoluteEvents [33]=absoluteServiceReady [34]=lastAbsX [35]=lastAbsY
+static uint32_t drcTouchDiag[36] {};
 
 // Raw bytes of the most recent touch panel report, for offline inspection.
 static uint32_t drcTouchRaw[32] {};
@@ -110,6 +115,121 @@ static mach_vm_address_t drcOrgIfaceHandleRep = 0;
 
 static bool drcTouchArmed = false;
 
+// Boot arguments. The panel can be disabled entirely, or forced back to the
+// relative mouse mode of 0.8.8 when the absolute pointer is not suitable.
+//   -wex-no-panel            never translate the panel reports
+//   -wex-drc-panel-relative  use the relative mouse instead of the absolute pointer
+static bool drcPanelDisabled = false;
+static bool drcPanelRelative = false;
+
+// Whether the panel is driven through the absolute pointer service. It is the
+// default, and falls back to the relative mouse when the service is not ready.
+static bool drcPanelAbsolute() {
+	return !drcPanelDisabled && !drcPanelRelative;
+}
+
+// The virtual absolute pointer service. Apple's IOHIDEventDriver ignores
+// absolute X/Y on a Mouse collection, so the panel cannot drive the cursor by
+// a rewritten HID report. An IOHIDEventService can dispatch absolute pointer
+// events directly, with the AffixToScreen option that binds the coordinates to
+// the workspace instead of treating them as relative movement.
+class DRCAbsolutePointer : public IOHIDEventService {
+	OSDeclareDefaultStructors(DRCAbsolutePointer)
+public:
+	bool init(OSDictionary *properties = 0) APPLE_KEXT_OVERRIDE;
+	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+
+	// Publish a generic desktop pointer so the event system creates the
+	// absolute pointer nub for this service.
+	UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0x01; }   // Generic Desktop
+	UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0x01; }       // Pointer
+
+	// Called from the report hook with coordinates in the workspace bounds.
+	void dispatchPanel(uint64_t ts, SInt32 x, SInt32 y, IOGBounds *bounds, UInt32 btn);
+};
+OSDefineMetaClassAndStructors(DRCAbsolutePointer, IOHIDEventService)
+
+bool DRCAbsolutePointer::init(OSDictionary *properties) {
+	if (!IOHIDEventService::init(properties))
+		return false;
+	setProperty("PrimaryUsagePage", 1U, 32);
+	setProperty("PrimaryUsage", 1U, 32);
+	return true;
+}
+
+bool DRCAbsolutePointer::start(IOService *provider) {
+	if (!IOHIDEventService::start(provider))
+		return false;
+	setName("DRCAbsolutePointer");
+	return true;
+}
+
+void DRCAbsolutePointer::dispatchPanel(uint64_t ts, SInt32 x, SInt32 y, IOGBounds *bounds, UInt32 btn) {
+	AbsoluteTime at;
+	at.lo = static_cast<uint32_t>(ts & 0xFFFFFFFFULL);
+	at.hi = static_cast<uint32_t>(ts >> 32);
+	dispatchAbsolutePointerEvent(at, x, y, bounds, btn, true, 0, 0, 255,
+		kHIDDispatchOptionPointerNoAcceleration | kHIDDispatchOptionPointerAffixToScreen);
+}
+
+// Publish the virtual absolute pointer on the first panel report. The service
+// is kept for the lifetime of the module, like the trackpad nub.
+static DRCAbsolutePointer *drcAbsolutePointer = nullptr;
+
+static DRCAbsolutePointer *drcPublishAbsolutePointer() {
+	if (drcAbsolutePointer)
+		return drcAbsolutePointer;
+	auto plat = IOService::getPlatform();
+	if (!plat)
+		return nullptr;
+	auto svc = new DRCAbsolutePointer;
+	if (!svc)
+		return nullptr;
+	if (!svc->init()) {
+		svc->release();
+		return nullptr;
+	}
+	if (!svc->attach(plat)) {
+		svc->release();
+		return nullptr;
+	}
+	svc->registerService();
+	drcAbsolutePointer = svc;
+	drcTouchDiag[33] = 1;
+	return svc;
+}
+
+// Dispatch a panel contact as an absolute pointer event. The panel coordinates
+// are mapped linearly into the workspace bounds; the bounds can start at a
+// negative coordinate in a multi display layout.
+static void drcDispatchAbsolute(uint64_t ts, int x, int y, UInt32 btn) {
+	auto svc = drcPublishAbsolutePointer();
+	if (!svc)
+		return;
+	IOGBounds fallback {0, 2560, 0, 1600};
+	IOGBounds *bounds = &fallback;
+	if (auto hidSystem = IOHIDSystem::instance()) {
+		if (auto ws = hidSystem->workspaceBounds())
+			bounds = ws;
+	}
+	const int width = static_cast<int>(bounds->maxx) - static_cast<int>(bounds->minx);
+	const int height = static_cast<int>(bounds->maxy) - static_cast<int>(bounds->miny);
+	SInt32 ax = static_cast<SInt32>(bounds->minx);
+	SInt32 ay = static_cast<SInt32>(bounds->miny);
+	if (width > 0) {
+		const long long scaled = static_cast<long long>(x) * width / DRC_TOUCH_MAX_X;
+		ax += static_cast<SInt32>(scaled);
+	}
+	if (height > 0) {
+		const long long scaled = static_cast<long long>(y) * height / DRC_TOUCH_MAX_Y;
+		ay += static_cast<SInt32>(scaled);
+	}
+	svc->dispatchPanel(ts, ax, ay, bounds, btn);
+	drcTouchDiag[32]++;
+	drcTouchDiag[34] = static_cast<uint32_t>(ax);
+	drcTouchDiag[35] = static_cast<uint32_t>(ay);
+}
+
 // The report id that carries the synthesised absolute mouse report.
 static uint8_t drcTouchMouseRID = 0;
 
@@ -120,9 +240,11 @@ static uint8_t drcTouchMouseRID = 0;
 // services whose report descriptor was rebuilt are remembered, and only the
 // reports of those services are translated.
 //
-// The pointers are not retained, the services own them and outlive the module
-// registration. The check is a pointer comparison against the addresses that
-// were recorded, no reference is taken.
+// The services are recorded while the report descriptor is parsed, before any
+// report arrives. They are retained: the module lives for the whole boot and
+// never releases them, so a recorded address cannot be recycled by a different
+// service and mistaken for the panel or the touchpad. This lets the report hot
+// path identify a device by pointer comparison alone, with no property lookup.
 //
 // The panel publishes more than one service that carries the descriptor, so
 // a small list is kept.
@@ -133,15 +255,66 @@ static size_t drcTouchPanelDeviceCount = 0;
 // The HID service of the precision touchpad, tracked the same way.
 static IOService *drcTouchPadDevice = nullptr;
 
-// Remember a service whose report descriptor was rebuilt.
+// One-shot record of the last touchpad report consumed by VoodooInput. The
+// device hook and the interface hook see the same report; after the first hook
+// consumed it the second must not forward it again.
+struct DRCConsumedReport {
+	IOMemoryDescriptor *report;
+	uint64_t ts;
+	size_t len;
+};
+static DRCConsumedReport drcLastConsumedPad {nullptr, 0, 0};
+
+// The absolute path leaves the panel report untouched, so the device and the
+// interface hook both see the same RID 1 frame. This one-shot record prevents a
+// second absolute event for the same frame.
+static DRCConsumedReport drcLastDispatchedTouch {nullptr, 0, 0};
+
+// Remember a service whose report descriptor was rebuilt. The reference is
+// kept for the lifetime of the module.
 static void drcRememberDevice(IOService **list, size_t &count, IOService *svc) {
 	if (!svc)
 		return;
 	for (size_t i = 0; i < count; ++i)
 		if (list[i] == svc)
 			return;
-	if (count < kDRCTouchDeviceMax)
+	if (count < kDRCTouchDeviceMax) {
+		svc->retain();
 		list[count++] = svc;
+	}
+}
+
+enum DRCCachedRole { kDRCRoleNone = 0, kDRCRolePanel, kDRCRolePad };
+
+// Identify a report source by pointer comparison against the services that
+// were recorded during descriptor parsing. This is the identity guard on the
+// report hot path: no getProperty, no property-table lock. The direct compare
+// handles the device-level hooks without touching the registry; the parent
+// walk handles the interface-level hook, whose object is a child of the
+// service that carried the descriptor.
+static DRCCachedRole drcCachedRole(void *obj) {
+	if (!obj)
+		return kDRCRoleNone;
+	auto svc = static_cast<IOService *>(obj);
+	// Fast path: the report arrived at a recorded service itself.
+	for (size_t i = 0; i < drcTouchPanelDeviceCount; ++i)
+		if (svc == drcTouchPanelDevices[i])
+			return kDRCRolePanel;
+	if (svc == drcTouchPadDevice)
+		return kDRCRolePad;
+	// Reports also arrive at the individual interface services, which are
+	// children of the service whose descriptor was rebuilt.
+	for (int depth = 0; depth < 4; ++depth) {
+		svc = OSDynamicCast(IOService, svc->getParentEntry(gIOServicePlane));
+		if (!svc)
+			break;
+		for (size_t i = 0; i < drcTouchPanelDeviceCount; ++i)
+			if (svc == drcTouchPanelDevices[i])
+				return kDRCRolePanel;
+		if (svc == drcTouchPadDevice)
+			return kDRCRolePad;
+	}
+	return kDRCRoleNone;
 }
 
 // Touch panel gesture state.
@@ -284,58 +457,6 @@ static void drcRecordPrimaryUsage(void *obj) {
 // are not published yet while the descriptor is parsed.
 static bool drcIsTouchHIDService(void *obj) {
 	return drcTouchVendorMatch(obj) != 0;
-}
-
-// Whether the object is a report source of the magnet input suite.
-//
-// The identifiers are published by the time the reports arrive, so this test
-// is strict. A report of a device that does not identify itself is left
-// alone, the magnet keyboard shares the vendor and product identifiers with
-// the touch panel and must not be rewritten.
-static bool drcIsTouchReportSource(void *obj) {
-	return drcTouchVendorMatch(obj) == 1;
-}
-
-// Whether the object is the touch panel or one of its children.
-//
-// The panel and the magnet keyboard share the vendor and product identifiers,
-// so the identifiers alone do not separate the two devices. The services whose
-// report descriptor was rebuilt are remembered, and a report is only
-// translated when it belongs to one of them.
-//
-// The reports of a panel arrive at the panel service itself and at its
-// interface services, so the ancestry is walked up to the panel.
-//
-// The walk stops when the panel is not known yet. The panel publishes its
-// services before the first report arrives, but if it does not, the report is
-// translated anyway, because the report id and the length identify a panel
-// frame on their own.
-static bool drcIsPanelService(void *obj) {
-	if (!obj)
-		return false;
-	if (drcTouchPanelDeviceCount == 0)
-		return true;
-	auto svc = static_cast<IOService *>(obj);
-	for (int depth = 0; depth < 8 && svc; ++depth) {
-		for (size_t i = 0; i < drcTouchPanelDeviceCount; ++i)
-			if (svc == drcTouchPanelDevices[i])
-				return true;
-		svc = OSDynamicCast(IOService, svc->getParentEntry(gIOServicePlane));
-	}
-	return false;
-}
-
-// Whether the object is the given service or one of its children.
-static bool drcIsServiceOf(void *obj, IOService *root) {
-	if (!obj || !root)
-		return false;
-	auto svc = static_cast<IOService *>(obj);
-	for (int depth = 0; depth < 8 && svc; ++depth) {
-		if (svc == root)
-			return true;
-		svc = OSDynamicCast(IOService, svc->getParentEntry(gIOServicePlane));
-	}
-	return false;
 }
 
 #pragma mark - HID report descriptor handling
@@ -788,8 +909,12 @@ static IOReturn drcWrapParseReportDesc(void *dev, IOMemoryDescriptor *report, ui
 				if (drcPatchTrackpadMouse(tmp, len)) {
 					__atomic_fetch_add(&drcTouchDiag[17], 1, __ATOMIC_RELAXED);
 					// Remember the service of the touchpad, so the reports
-					// of the panel are not read as touchpad reports.
-					drcTouchPadDevice = static_cast<IOService *>(dev);
+					// of the panel are not read as touchpad reports. It is
+					// retained so the cached pointer cannot go stale.
+					if (!drcTouchPadDevice) {
+						drcTouchPadDevice = static_cast<IOService *>(dev);
+						drcTouchPadDevice->retain();
+					}
 				}
 
 				size_t newLen = len;
@@ -1123,24 +1248,19 @@ enum DRCPadResult {
 //
 // and the physical button state in byte 29.
 static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescriptor *report,
-	uint32_t rtype, uint32_t opts) {
+	uint32_t rtype, uint32_t opts, size_t len, uint8_t rid) {
 	if (!dev || !report || rtype != 0)
 		return DRCPadUnhandled;
-	if (!drcIsTouchReportSource(dev))
+	if (rid != DRC_TOUCH_RID_PAD || len < 30 || len > 64)
 		return DRCPadUnhandled;
-	// The touchpad service is known, so only its reports are read. A report
-	// of another device of the suite is left alone.
-	if (drcTouchPadDevice && !drcIsServiceOf(dev, drcTouchPadDevice))
+	if (drcLastConsumedPad.report == report && drcLastConsumedPad.ts == ts &&
+	    drcLastConsumedPad.len == len)
 		return DRCPadUnhandled;
-
-	const size_t len = report->getLength();
-	if (len < 30 || len > 64)
+	if (drcCachedRole(dev) != kDRCRolePad)
 		return DRCPadUnhandled;
 
 	uint8_t buf[64] {};
 	if (report->readBytes(0, buf, len) != len)
-		return DRCPadUnhandled;
-	if (buf[0] != DRC_TOUCH_RID_PAD)
 		return DRCPadUnhandled;
 
 	int n = 0;
@@ -1181,6 +1301,7 @@ static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescri
 	// report a second time.
 	if (drcForwardToVoodooInput(n, cids, fx, fy, physBtn)) {
 		drcPadDiag[3] = 1;
+		drcLastConsumedPad = {report, ts, len};
 		return DRCPadConsumed;
 	}
 	drcPadDiag[3] = 0;
@@ -1188,8 +1309,10 @@ static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescri
 	// The nub exists but VoodooInput has not attached yet. The report is
 	// held back, the fallback must not run before the native path is
 	// available, it would create a second mouse next to the trackpad.
-	if (drcTrackpadNub && ++drcPadWaiting < DRC_PAD_FALLBACK_AFTER)
+	if (drcTrackpadNub && ++drcPadWaiting < DRC_PAD_FALLBACK_AFTER) {
+		drcLastConsumedPad = {report, ts, len};
 		return DRCPadConsumed;
+	}
 	drcPadWaiting = 0;
 
 	// Fallback path, a relative mouse without VoodooInput. The report id
@@ -1205,6 +1328,33 @@ static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescri
 }
 
 #pragma mark - Report translation
+
+// Cheap pre-filter shared by every hook, before any device identity check.
+//
+// The hooks are installed on IOHIDFamily globally: every HID report of the
+// system passes through them. Most reports are not from the magnet input
+// suite. Reject them by length and report id first, which costs one getLength
+// and one byte read, instead of the property lookups the identity check needs.
+//
+// The panel report is 32 bytes with report id 1, the pad report is 30 bytes
+// with report id 7. Other devices also use those ids, so a match here only
+// admits the report to the real identity check; it never replaces it.
+//
+// Returns false when the report cannot be one of the suite reports. On true,
+// len and rid carry the values already read, so the translation does not read
+// them again.
+static bool drcClassifyReport(IOMemoryDescriptor *report, size_t &len, uint8_t &rid) {
+	if (!report)
+		return false;
+	len = report->getLength();
+	if (len < 30 || len > 64)
+		return false;
+	uint8_t first = 0;
+	if (report->readBytes(0, &first, 1) != 1)
+		return false;
+	rid = first;
+	return rid == DRC_TOUCH_RID_RAW || rid == DRC_TOUCH_RID_PAD;
+}
 
 /**
  *  Rewrite one touch panel report into a relative mouse report.
@@ -1234,33 +1384,29 @@ static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescri
  *  Returns true when the report was rewritten.
  */
 static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *report,
-	uint32_t rtype, uint32_t opts, IOReturn &outRet) {
+	uint32_t rtype, uint32_t opts, size_t len, uint8_t rid, IOReturn &outRet) {
 	if (!dev || !report || rtype != 0)
 		return false;
-	if (!drcIsTouchReportSource(dev)) {
-		// A device of another vendor, or a device that does not identify
-		// itself. It is counted so a missing panel is not mistaken for a
-		// missing report.
-		__atomic_fetch_add(&drcTouchDiag[18], 1, __ATOMIC_RELAXED);
+	if (rid != DRC_TOUCH_RID_RAW || len < 32 || len > 64)
 		return false;
-	}
-	if (!drcTouchMouseRID)
+	if (drcPanelDisabled)
 		return false;
-	// The magnet keyboard shares the identifiers with the panel, so the
-	// report is only translated when it belongs to the panel.
-	if (!drcIsPanelService(dev)) {
+	// The identity check is a pointer comparison against the services recorded
+	// while their descriptors were parsed. It never touches the registry lock.
+	// A HID report reaches both the device and the interface hook; the one-shot
+	// record makes the absolute path dispatch only once for the same frame.
+	if (drcLastDispatchedTouch.report == report && drcLastDispatchedTouch.ts == ts &&
+	    drcLastDispatchedTouch.len == len)
+		return false;
+	if (drcCachedRole(dev) != kDRCRolePanel) {
 		__atomic_fetch_add(&drcTouchDiag[24], 1, __ATOMIC_RELAXED);
 		return false;
 	}
-
-	const size_t len = report->getLength();
-	if (len < 32 || len > 64)
+	if (!drcPanelAbsolute() && !drcTouchMouseRID)
 		return false;
 
 	uint8_t buf[64] {};
 	if (report->readBytes(0, buf, len) != len)
-		return false;
-	if (buf[0] != DRC_TOUCH_RID_RAW)
 		return false;
 
 	int n = 0;
@@ -1288,9 +1434,14 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 
 	__atomic_fetch_add(&drcTouchDiag[6], 1, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&drcTouchDiag[19], 1, __ATOMIC_RELAXED);
-	// The primary usage is only known once the descriptor was parsed, so it
-	// is read on the report path.
-	drcRecordPrimaryUsage(dev);
+	// Read the primary usage only once, when the panel is first seen. The
+	// global hooks see every report of the system, so a property lookup here
+	// would take a lock on every frame.
+	static bool usageRecorded = false;
+	if (!usageRecorded) {
+		drcRecordPrimaryUsage(dev);
+		usageRecorded = true;
+	}
 	drcTouchDiag[10] = static_cast<uint32_t>(n);
 	drcTouchDiag[11] = buf[1];
 	// The contact count of the panel is the last byte of the payload, the
@@ -1410,8 +1561,33 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 			__atomic_fetch_add(&drcTouchDiag[13], 1, __ATOMIC_RELAXED);
 	}
 
+	const bool wasTouching = drcTouchPrevCount > 0;
 	drcTouchPrevCount = n;
 	btn = drcTouchButtonDown ? 1 : 0;
+
+	if (drcPanelAbsolute()) {
+		// Absolute pointer mode. The first contact is mapped to the workspace
+		// and dispatched for every touched frame. The release frame is sent at
+		// the last position so the button goes up. An idle frame sends nothing.
+		// The relative fallback below is kept for the bootarg.
+		if (n > 0) {
+			drcTouchLastX = fx[0];
+			drcTouchLastY = fy[0];
+			drcDispatchAbsolute(ts, fx[0], fy[0], btn);
+		} else if (wasTouching) {
+			drcDispatchAbsolute(ts, drcTouchLastX, drcTouchLastY, btn);
+		}
+		drcTouchDiag[8] = drcTouchLastX;
+		drcTouchDiag[9] = drcTouchLastY;
+		drcTouchDiag[28] = btn;
+		drcTouchDiag[29] = drcTouchTracking ? 1U : 0U;
+		drcLastDispatchedTouch = {report, ts, len};
+		__atomic_fetch_add(&drcTouchDiag[7], 1, __ATOMIC_RELAXED);
+		outRet = kIOReturnSuccess;
+		(void)wheel;
+		(void)pan;
+		return true;
+	}
 
 	// The last position is kept for the diagnostics.
 	if (haveTrack) {
@@ -1453,35 +1629,47 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 }
 
 static IOReturn drcWrapHandleRepTime(void *dev, uint64_t ts, IOMemoryDescriptor *report, uint32_t rtype, uint32_t opts) {
-	IOReturn tr = kIOReturnSuccess;
-	if (drcTranslateTouchReport(dev, ts, report, rtype, opts, tr))
-		return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
-	switch (drcTranslatePadReport(dev, ts, report, rtype, opts)) {
-		case DRCPadForwarded:
+	size_t len = 0;
+	uint8_t rid = 0;
+	if (drcClassifyReport(report, len, rid)) {
+		IOReturn tr = kIOReturnSuccess;
+		if (drcTranslateTouchReport(dev, ts, report, rtype, opts, len, rid, tr))
 			return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
-		case DRCPadConsumed:
-			return kIOReturnSuccess;
-		case DRCPadUnhandled:
-			break;
+		switch (drcTranslatePadReport(dev, ts, report, rtype, opts, len, rid)) {
+			case DRCPadForwarded:
+				return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
+			case DRCPadConsumed:
+				return kIOReturnSuccess;
+			case DRCPadUnhandled:
+				break;
+		}
 	}
 	return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
 }
 
 // The asynchronous path cannot drop a report, the completion would stall.
-// The payload is rewritten in place and the report is passed on.
+// The panel report is rewritten in place and the report is passed on.
 static IOReturn drcWrapHandleRepAsync(void *dev, uint64_t ts, IOMemoryDescriptor *report, uint32_t rtype,
 	uint32_t opts, uint32_t timeout, void *comp) {
-	IOReturn tr = kIOReturnSuccess;
-	drcTranslateTouchReport(dev, ts, report, rtype, opts, tr);
-	drcTranslatePadReport(dev, ts, report, rtype, opts);
+	size_t len = 0;
+	uint8_t rid = 0;
+	if (drcClassifyReport(report, len, rid)) {
+		IOReturn tr = kIOReturnSuccess;
+		drcTranslateTouchReport(dev, ts, report, rtype, opts, len, rid, tr);
+		drcTranslatePadReport(dev, ts, report, rtype, opts, len, rid);
+	}
 	return FunctionCast(drcWrapHandleRepAsync, drcOrgHandleRepAsync)(dev, ts, report, rtype, opts, timeout, comp);
 }
 
 // The interface path delivers the reports of the individual interfaces.
 static void drcWrapIfaceHandleRep(void *iface, uint64_t ts, IOMemoryDescriptor *report, uint32_t rtype, uint32_t opts) {
-	IOReturn tr = kIOReturnSuccess;
-	drcTranslateTouchReport(iface, ts, report, rtype, opts, tr);
-	drcTranslatePadReport(iface, ts, report, rtype, opts);
+	size_t len = 0;
+	uint8_t rid = 0;
+	if (drcClassifyReport(report, len, rid)) {
+		IOReturn tr = kIOReturnSuccess;
+		drcTranslateTouchReport(iface, ts, report, rtype, opts, len, rid, tr);
+		drcTranslatePadReport(iface, ts, report, rtype, opts, len, rid);
+	}
 	FunctionCast(drcWrapIfaceHandleRep, drcOrgIfaceHandleRep)(iface, ts, report, rtype, opts);
 }
 
@@ -1568,6 +1756,8 @@ void DRCTouch::init() {
 	if (drcTouchArmed)
 		return;
 	drcTouchArmed = true;
+	PE_parse_boot_argn("-wex-no-panel", &drcPanelDisabled, sizeof(drcPanelDisabled));
+	PE_parse_boot_argn("-wex-drc-panel-relative", &drcPanelRelative, sizeof(drcPanelRelative));
 
 	// The module is harmless on other hardware, the hooks only act on the
 	// matching vendor and product identifiers.
