@@ -22,7 +22,6 @@
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
 #include <IOKit/hid/IOHIDEventService.h>
-#include <IOKit/hidsystem/IOHIDSystem.h>
 // IOService::getPlatform() returns an IOPlatformExpert. The full class
 // definition is needed to attach a nub to it, the forward declaration in
 // IOService.h is not enough.
@@ -139,11 +138,6 @@ public:
 	bool init(OSDictionary *properties = 0) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 
-	// Publish a generic desktop pointer so the event system creates the
-	// absolute pointer nub for this service.
-	UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0x01; }   // Generic Desktop
-	UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0x01; }       // Pointer
-
 	// Called from the report hook with coordinates in the workspace bounds.
 	void dispatchPanel(uint64_t ts, SInt32 x, SInt32 y, IOGBounds *bounds, UInt32 btn);
 };
@@ -165,9 +159,7 @@ bool DRCAbsolutePointer::start(IOService *provider) {
 }
 
 void DRCAbsolutePointer::dispatchPanel(uint64_t ts, SInt32 x, SInt32 y, IOGBounds *bounds, UInt32 btn) {
-	AbsoluteTime at;
-	at.lo = static_cast<uint32_t>(ts & 0xFFFFFFFFULL);
-	at.hi = static_cast<uint32_t>(ts >> 32);
+	AbsoluteTime at = static_cast<AbsoluteTime>(ts);
 	dispatchAbsolutePointerEvent(at, x, y, bounds, btn, true, 0, 0, 255,
 		kHIDDispatchOptionPointerNoAcceleration | kHIDDispatchOptionPointerAffixToScreen);
 }
@@ -208,10 +200,6 @@ static void drcDispatchAbsolute(uint64_t ts, int x, int y, UInt32 btn) {
 		return;
 	IOGBounds fallback {0, 2560, 0, 1600};
 	IOGBounds *bounds = &fallback;
-	if (auto hidSystem = IOHIDSystem::instance()) {
-		if (auto ws = hidSystem->workspaceBounds())
-			bounds = ws;
-	}
 	const int width = static_cast<int>(bounds->maxx) - static_cast<int>(bounds->minx);
 	const int height = static_cast<int>(bounds->maxy) - static_cast<int>(bounds->miny);
 	SInt32 ax = static_cast<SInt32>(bounds->minx);
