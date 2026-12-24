@@ -44,6 +44,11 @@
 // Report identifier of the raw touch panel report.
 #define DRC_TOUCH_RID_RAW 0x01
 
+// Report identifier of the native absolute mouse collection that replaces the
+// panel descriptor. The panel's original descriptor uses 0x0E for a vendor
+// collection, which is removed when the descriptor is replaced.
+#define DRC_TOUCH_RID_ABS_MOUSE 0x0E
+
 // Report identifier of the raw precision touchpad report.
 #define DRC_TOUCH_RID_PAD 0x07
 
@@ -117,6 +122,10 @@ static bool drcTouchArmed = false;
 //   -wex-no-panel  never translate the panel reports
 static bool drcPanelDisabled = false;
 
+// Boot argument to keep the old relative mouse behaviour of the touch panel.
+//   -wex-drc-panel-relative  use the relative mouse fallback
+static bool drcPanelRelative = false;
+
 // The report id that carries the synthesised absolute mouse report.
 static uint8_t drcTouchMouseRID = 0;
 
@@ -151,6 +160,12 @@ struct DRCConsumedReport {
 	size_t len;
 };
 static DRCConsumedReport drcLastConsumedPad {nullptr, 0, 0};
+
+// One-shot record of the last touch panel report translated in absolute mode.
+// A frame that needs no mouse event is not rewritten and keeps report id 1, so
+// the interface hook would otherwise see it again and advance the gesture
+// state a second time.
+static DRCConsumedReport drcLastTranslatedTouch {nullptr, 0, 0};
 
 // Remember a service whose report descriptor was rebuilt. The reference is
 // kept for the lifetime of the module.
@@ -221,6 +236,8 @@ static int drcTouchPrevCx = 0;
 static int drcTouchPrevCy = 0;
 static int drcTouchScrollAccX = 0;
 static int drcTouchScrollAccY = 0;
+// Absolute mode: a single contact after a two finger scroll must not click.
+static bool drcTouchWasMulti = false;
 
 static inline int8_t drcClampI8(int v) {
 	return static_cast<int8_t>(v < -127 ? -127 : (v > 127 ? 127 : v));
@@ -698,6 +715,56 @@ static bool drcRebuildTouchDescriptor(uint8_t *buf, size_t len, size_t &outLen) 
 	return true;
 }
 
+// Replace the touch panel report descriptor with a native absolute mouse.
+//
+// The panel's original descriptor declares a Windows Touch Screen digitizer
+// followed by a vendor collection. The system has no driver for a touch
+// screen, so a descriptor that keeps it as its primary collection never gets
+// claimed. Replacing the whole descriptor with a clean mouse collection makes
+// the device a native absolute pointer:
+//
+//   byte 0  report id (0x0E)
+//   byte 1  buttons (bit 0 = left)
+//   byte 2  X low,  byte 3 X high  (0 .. 25600, absolute)
+//   byte 4  Y low,  byte 5 Y high  (0 .. 16000, absolute)
+//   byte 6  wheel (relative)
+//   byte 7  AC pan (relative)
+//
+// A single contact reports its absolute position and presses the left button,
+// so the pointer moves to the finger and a tap clicks there. Two contacts
+// report the centre of the pair and produce wheel and pan from the movement
+// of the centre without pressing the button.
+//
+// The descriptor is 75 bytes, shorter than the 364 byte original, so it fits
+// in the caller's buffer without moving any data.
+static bool drcBuildAbsMouseDescriptor(uint8_t *buf, size_t cap, size_t &outLen) {
+	static constexpr uint8_t kIf0AbsMouse[75] {
+		0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, // Usage Page (GD), Usage (Mouse), Collection (Application)
+		0x85, DRC_TOUCH_RID_ABS_MOUSE,      // Report ID (0x0E)
+		0x09, 0x01, 0xA1, 0x00,             // Usage (Pointer), Collection (Physical)
+		0x05, 0x09, 0x19, 0x01, 0x29, 0x03, // Usage Page (Button), Min 1, Max 3
+		0x15, 0x00, 0x25, 0x01,             // Logical Min 0, Max 1
+		0x75, 0x01, 0x95, 0x03, 0x81, 0x02, // 3 x 1 bit buttons
+		0x95, 0x05, 0x81, 0x01,             // 5 bit padding
+		0x05, 0x01,                         // Usage Page (Generic Desktop)
+		0x15, 0x00, 0x26, 0x00, 0x64,       // Logical Min 0, Max 25600
+		0x75, 0x10, 0x95, 0x01, 0x09, 0x30, 0x81, 0x02, // X, 16 bit absolute
+		0x26, 0x80, 0x3E, 0x09, 0x31, 0x81, 0x02,       // Y, Logical Max 16000, 16 bit absolute
+		0x09, 0x38,                         // Usage (Wheel)
+		0x15, 0x81, 0x25, 0x7F,             // Logical Min -127, Max 127
+		0x75, 0x08, 0x95, 0x01, 0x81, 0x06, // Wheel, 8 bit relative
+		0x05, 0x0C, 0x0A, 0x38, 0x02, 0x81, 0x06, // Consumer, AC Pan, 8 bit relative
+		0xC0, 0xC0                          // End Collection, End Collection
+	};
+	if (!buf || cap < sizeof(kIf0AbsMouse))
+		return false;
+	memcpy(buf, kIf0AbsMouse, sizeof(kIf0AbsMouse));
+	outLen = sizeof(kIf0AbsMouse);
+	drcTouchMouseRID = DRC_TOUCH_RID_ABS_MOUSE;
+	drcTouchDiag[15] = 56; // the absolute mouse report is 7 payload bytes
+	return true;
+}
+
 // Clamp the invalid 255 logical maximum of a HID report descriptor.
 //
 // The magnet input suite declares byte sized vendor fields with a logical
@@ -800,7 +867,14 @@ static IOReturn drcWrapParseReportDesc(void *dev, IOMemoryDescriptor *report, ui
 				}
 
 				size_t newLen = len;
-				if (drcRebuildTouchDescriptor(tmp, len, newLen)) {
+				// The default replaces the panel descriptor with a clean native
+				// absolute mouse collection. The boot argument keeps the old
+				// relative mouse fallback, which prepends to the original
+				// descriptor instead.
+				const bool rebuilt = drcPanelRelative
+					? drcRebuildTouchDescriptor(tmp, len, newLen)
+					: drcBuildAbsMouseDescriptor(tmp, len, newLen);
+				if (rebuilt) {
 					drcTouchDiag[2] = 1;
 					drcTouchDiag[4] = static_cast<uint32_t>(newLen);
 					drcTouchDiag[5] = drcTouchMouseRID;
@@ -1238,8 +1312,112 @@ static bool drcClassifyReport(IOMemoryDescriptor *report, size_t &len, uint8_t &
 	return rid == DRC_TOUCH_RID_RAW || rid == DRC_TOUCH_RID_PAD;
 }
 
+// Rewrite one touch panel report into the native absolute mouse report.
+//
+// A single contact reports its absolute position and presses the left button,
+// so the pointer moves to the finger and a tap clicks at that position. Two
+// contacts report the centre of the pair and produce wheel and pan from the
+// movement of the centre, without pressing the button. A contact that follows
+// a two finger scroll does not click.
+//
+// The report is written back in the same buffer, so the caller passes it on to
+// the original handleReportWithTime.
+static bool drcTranslateTouchAbsolute(IOMemoryDescriptor *report, size_t len,
+	const uint16_t *fx, const uint16_t *fy, int n) {
+	uint8_t out[64] {};
+	bool emit = false;
+	uint8_t btn = 0;
+	uint16_t ox = drcTouchLastX, oy = drcTouchLastY;
+	int wheel = 0, pan = 0;
+
+	if (n == 1) {
+		ox = fx[0];
+		oy = fy[0];
+		drcTouchLastX = ox;
+		drcTouchLastY = oy;
+		btn = drcTouchWasMulti ? 0 : 1;
+		emit = true;
+	} else if (n >= 2) {
+		drcTouchWasMulti = true;
+		const int cx = (static_cast<int>(fx[0]) + static_cast<int>(fx[1])) / 2;
+		const int cy = (static_cast<int>(fy[0]) + static_cast<int>(fy[1])) / 2;
+		ox = static_cast<uint16_t>(cx);
+		oy = static_cast<uint16_t>(cy);
+		drcTouchLastX = ox;
+		drcTouchLastY = oy;
+		btn = 0;
+		if (drcTouchPrevCount >= 2) {
+			const int dcx = cx - drcTouchPrevCx;
+			const int dcy = cy - drcTouchPrevCy;
+			// Ignore jumps, they are not a scroll gesture.
+			if (dcx > -3500 && dcx < 3500 && dcy > -3500 && dcy < 3500) {
+				drcTouchScrollAccY += dcy;
+				drcTouchScrollAccX += dcx;
+				while (drcTouchScrollAccY >= 200) {
+					++wheel;
+					drcTouchScrollAccY -= 200;
+				}
+				while (drcTouchScrollAccY <= -200) {
+					--wheel;
+					drcTouchScrollAccY += 200;
+				}
+				while (drcTouchScrollAccX >= 240) {
+					--pan;
+					drcTouchScrollAccX -= 240;
+				}
+				while (drcTouchScrollAccX <= -240) {
+					++pan;
+					drcTouchScrollAccX += 240;
+				}
+			}
+		} else {
+			drcTouchScrollAccX = 0;
+			drcTouchScrollAccY = 0;
+		}
+		drcTouchPrevCx = cx;
+		drcTouchPrevCy = cy;
+		emit = (drcTouchPrevCount < 2 || wheel != 0 || pan != 0);
+	} else if (drcTouchPrevCount > 0) {
+		// All fingers lifted, release the button at the last position.
+		btn = 0;
+		drcTouchWasMulti = false;
+		drcTouchScrollAccX = 0;
+		drcTouchScrollAccY = 0;
+		emit = true;
+	}
+	drcTouchPrevCount = n;
+	drcTouchDiag[8] = drcTouchLastX;
+	drcTouchDiag[9] = drcTouchLastY;
+	drcTouchDiag[28] = btn;
+	if (emit) {
+		out[0] = DRC_TOUCH_RID_ABS_MOUSE;
+		out[1] = btn;
+		out[2] = static_cast<uint8_t>(ox & 0xFF);
+		out[3] = static_cast<uint8_t>((ox >> 8) & 0xFF);
+		out[4] = static_cast<uint8_t>(oy & 0xFF);
+		out[5] = static_cast<uint8_t>((oy >> 8) & 0xFF);
+		out[6] = static_cast<uint8_t>(drcClampI8(wheel));
+		out[7] = static_cast<uint8_t>(drcClampI8(pan));
+		report->writeBytes(0, out, len);
+		__atomic_fetch_add(&drcTouchDiag[7], 1, __ATOMIC_RELAXED);
+		if (n == 1 && btn)
+			__atomic_fetch_add(&drcTouchDiag[14], 1, __ATOMIC_RELAXED);
+		if (n == 0)
+			__atomic_fetch_add(&drcTouchDiag[12], 1, __ATOMIC_RELAXED);
+		if (wheel != 0 || pan != 0)
+			__atomic_fetch_add(&drcTouchDiag[13], 1, __ATOMIC_RELAXED);
+	}
+	return emit;
+}
+
+enum DRCTouchResult {
+	DRCTouchUnhandled, // not from the panel, pass through
+	DRCTouchForwarded, // rewritten, pass on to the original handler
+	DRCTouchConsumed,  // handled, do not pass the raw report on
+};
+
 /**
- *  Rewrite one touch panel report into a relative mouse report.
+ *  Rewrite one touch panel report into a mouse report.
  *
  *  The raw report carries five contacts of six bytes each:
  *
@@ -1250,41 +1428,42 @@ static bool drcClassifyReport(IOMemoryDescriptor *report, size_t &len, uint8_t &
  *
  *  and the contact count of the panel in byte 30.
  *
- *  The report id is replaced by the one of the mouse collection and the
- *  first payload bytes carry the mouse data. The report length stays the
- *  same, so the frame is accepted by the system.
- *
- *  The panel reports absolute positions, the mouse reports displacement. The
- *  difference to the position of the previous frame is computed and written
- *  as the movement of the pointer. The first frame of a contact anchors the
- *  pointer, so the pointer does not jump to the position of the finger.
+ *  By default the report is rewritten into a native absolute mouse report:
+ *  the pointer moves to the finger and a tap clicks at that position. With
+ *  -wex-drc-panel-relative the report is rewritten into a relative mouse
+ *  report instead, where the difference to the previous frame drives the
+ *  pointer and the first frame anchors it.
  *
  *  A single contact presses the button and holds it until the contact ends,
  *  which turns a tap into a click and a movement into a drag. Two or more
  *  contacts scroll and do not press the button.
  *
- *  Returns true when the report was rewritten.
+ *  Returns how the caller should dispose of the report.
  */
-static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *report,
+static DRCTouchResult drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *report,
 	uint32_t rtype, uint32_t opts, size_t len, uint8_t rid, IOReturn &outRet) {
 	if (!dev || !report || rtype != 0)
-		return false;
+		return DRCTouchUnhandled;
 	if (rid != DRC_TOUCH_RID_RAW || len < 32 || len > 64)
-		return false;
+		return DRCTouchUnhandled;
 	if (drcPanelDisabled)
-		return false;
+		return DRCTouchUnhandled;
+	if (!drcPanelRelative &&
+	    drcLastTranslatedTouch.report == report && drcLastTranslatedTouch.ts == ts &&
+	    drcLastTranslatedTouch.len == len)
+		return DRCTouchUnhandled;
 	// The identity check is a pointer comparison against the services recorded
 	// while their descriptors were parsed. It never touches the registry lock.
 	if (drcCachedRole(dev) != kDRCRolePanel) {
 		__atomic_fetch_add(&drcTouchDiag[24], 1, __ATOMIC_RELAXED);
-		return false;
+		return DRCTouchUnhandled;
 	}
 	if (!drcTouchMouseRID)
-		return false;
+		return DRCTouchUnhandled;
 
 	uint8_t buf[64] {};
 	if (report->readBytes(0, buf, len) != len)
-		return false;
+		return DRCTouchUnhandled;
 
 	int n = 0;
 	uint16_t fx[5] {}, fy[5] {};
@@ -1330,6 +1509,15 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 	drcTouchDiag[22] = buf[7];
 	for (size_t k = 0; k < 32 && k < len; ++k)
 		drcTouchRaw[k] = buf[k];
+
+	if (!drcPanelRelative) {
+		drcLastTranslatedTouch = {report, ts, len};
+		const bool emit = drcTranslateTouchAbsolute(report, len, fx, fy, n);
+		outRet = kIOReturnSuccess;
+		(void)ts;
+		(void)opts;
+		return emit ? DRCTouchForwarded : DRCTouchConsumed;
+	}
 
 	bool emit = false;
 	uint8_t btn = 0;
@@ -1477,7 +1665,7 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 	(void)ts;
 	(void)opts;
 	(void)emit;
-	return true;
+	return DRCTouchForwarded;
 }
 
 static IOReturn drcWrapHandleRepTime(void *dev, uint64_t ts, IOMemoryDescriptor *report, uint32_t rtype, uint32_t opts) {
@@ -1485,8 +1673,14 @@ static IOReturn drcWrapHandleRepTime(void *dev, uint64_t ts, IOMemoryDescriptor 
 	uint8_t rid = 0;
 	if (drcClassifyReport(report, len, rid)) {
 		IOReturn tr = kIOReturnSuccess;
-		if (drcTranslateTouchReport(dev, ts, report, rtype, opts, len, rid, tr))
-			return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
+		switch (drcTranslateTouchReport(dev, ts, report, rtype, opts, len, rid, tr)) {
+			case DRCTouchForwarded:
+				return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
+			case DRCTouchConsumed:
+				return kIOReturnSuccess;
+			case DRCTouchUnhandled:
+				break;
+		}
 		switch (drcTranslatePadReport(dev, ts, report, rtype, opts, len, rid)) {
 			case DRCPadForwarded:
 				return FunctionCast(drcWrapHandleRepTime, drcOrgHandleRepTime)(dev, ts, report, rtype, opts);
@@ -1609,6 +1803,7 @@ void DRCTouch::init() {
 		return;
 	drcTouchArmed = true;
 	PE_parse_boot_argn("-wex-no-panel", &drcPanelDisabled, sizeof(drcPanelDisabled));
+	PE_parse_boot_argn("-wex-drc-panel-relative", &drcPanelRelative, sizeof(drcPanelRelative));
 
 	// The module is harmless on other hardware, the hooks only act on the
 	// matching vendor and product identifiers.

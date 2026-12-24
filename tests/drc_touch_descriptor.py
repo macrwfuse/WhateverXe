@@ -39,6 +39,7 @@ def main():
     # The types and the logical ranges come from the same source, so a change
     # of the panel geometry cannot silently pass this replay.
     body = '\n'.join([
+        extract(source, r'#define DRC_TOUCH_RID_ABS_MOUSE 0x[0-9A-Fa-f]+'),
         extract(source, r'#define DRC_TOUCH_MAX_X \d+'),
         extract(source, r'#define DRC_TOUCH_MAX_Y \d+'),
         extract(source, r'#define DRC_TOUCH_UNITS_PER_PIXEL \d+'),
@@ -59,6 +60,7 @@ def main():
         extract(source, r'static uint8_t drcPickMouseReportID\(.*?\n\}'),
         extract(source, r'static size_t drcBuildMouseCollection\(.*?\n\}'),
         extract(source, r'static bool drcRebuildTouchDescriptor\(.*?\n\}'),
+        extract(source, r'static bool drcBuildAbsMouseDescriptor\(.*?\n\}'),
         extract(source, r'static uint32_t drcPatchLogicalMax\(.*?\n\}'),
         extract(source, r'static uint32_t drcPatchTrackpadMouse\(.*?\n\}'),
     ])
@@ -67,6 +69,11 @@ def main():
     assert 'drcCachedRole(dev) != kDRCRolePanel' in source
     assert 'drcCachedRole(dev) != kDRCRolePad' in source
     assert 'drcClassifyReport(report, len, rid)' in source
+    # The default panel path is the native absolute mouse, gated by the
+    # relative fallback boot argument.
+    assert 'if (!drcPanelRelative) {' in source
+    assert 'drcTranslateTouchAbsolute(report, len, fx, fy, n)' in source
+    assert 'PE_parse_boot_argn("-wex-drc-panel-relative"' in source
     code = r'''
 #include <cassert>
 #include <cstdint>
@@ -630,6 +637,113 @@ int main() {
 		// it is the width of the display.
 		assert(DRC_TOUCH_MAX_X / DRC_TOUCH_UNITS_PER_PIXEL == 2560);
 		assert(DRC_TOUCH_MAX_Y / DRC_TOUCH_UNITS_PER_PIXEL == 1600);
+	}
+
+	// The default replaces the panel descriptor with a clean 75 byte native
+	// absolute mouse collection, report id 0x0E. The digitizer and vendor
+	// collections are gone, so the mouse is the primary and only collection.
+	{
+		std::vector<uint8_t> abs(364, 0);
+		size_t absLen = 0;
+		assert(drcBuildAbsMouseDescriptor(abs.data(), abs.size(), absLen));
+		assert(absLen == 75);
+		assert(drcTouchMouseRID == DRC_TOUCH_RID_ABS_MOUSE);
+		assert(drcTouchMouseRID == 0x0E);
+		assert(drcTouchDiag[15] == 56);
+		assert(abs[0] == 0x05 && abs[1] == 0x01); // Usage Page (Generic Desktop)
+		assert(abs[2] == 0x09 && abs[3] == 0x02); // Usage (Mouse)
+		assert(abs[4] == 0xA1 && abs[5] == 0x01); // Collection (Application)
+		assert(abs[6] == 0x85 && abs[7] == 0x0E); // Report ID (0x0E)
+		// Verify the collection nesting is balanced and that it declares a
+		// single top level collection.
+		size_t depth = 0;
+		size_t tops = 0;
+		for (size_t i = 0; i < absLen; ) {
+			const uint8_t p = abs[i];
+			const size_t sz = (p & 3) == 0 ? 0 : ((p & 3) == 1 ? 1 : ((p & 3) == 2 ? 2 : 4));
+			const uint8_t type = (p >> 2) & 3;
+			const uint8_t tag = p >> 4;
+			if (type == 0 && tag == 10) {
+				if (depth == 0) ++tops;
+				++depth;
+			} else if (type == 0 && tag == 12) {
+				--depth;
+			}
+			i += 1 + sz;
+		}
+		assert(depth == 0);
+		assert(tops == 1);
+		// The absolute mouse report is 7 payload bytes (56 bits): three
+		// button bits, five padding bits, 16 bit X, 16 bit Y, wheel, pan.
+		assert(drcInputBits(abs.data(), absLen) == 56);
+
+		// X and Y are absolute, with the panel's 0..25600 and 0..16000
+		// ranges. Wheel and AC pan are relative. Locate the axes by usage,
+		// and check the input flags and logical ranges of the mouse
+		// collection only.
+		size_t rid = 0;
+		size_t pendingUsage = 0;
+		bool pendingUsageValid = false;
+		int32_t logMin = 0;
+		uint32_t logMax = 0;
+		bool seenMin = false;
+		uint32_t axisX = 0, axisY = 0, wheelFlags = 0, panFlags = 0;
+		int32_t axisXMin = 0, axisYMin = 0;
+		uint32_t axisXMax = 0, axisYMax = 0;
+		bool haveX = false, haveY = false, haveWheel = false, havePan = false;
+		for (size_t i = 0; i < absLen; ) {
+			const uint8_t p = abs[i];
+			const size_t sz = (p & 3) == 0 ? 0 : ((p & 3) == 1 ? 1 : ((p & 3) == 2 ? 2 : 4));
+			const uint8_t type = (p >> 2) & 3;
+			const uint8_t tag = p >> 4;
+			uint32_t value = 0;
+			for (size_t k = 0; k < sz; ++k)
+				value |= static_cast<uint32_t>(abs[i + 1 + k]) << (8 * k);
+			if (type == 1) {
+				if (tag == 8) rid = value;
+				else if (tag == 1) {
+					logMin = sz == 1 ? static_cast<int32_t>(static_cast<int8_t>(value))
+						: sz == 2 ? static_cast<int32_t>(static_cast<int16_t>(value))
+						: static_cast<int32_t>(value);
+					seenMin = true;
+				} else if (tag == 2) {
+					logMax = sz == 1 ? static_cast<uint32_t>(static_cast<int8_t>(value))
+						: sz == 2 ? static_cast<uint32_t>(static_cast<int16_t>(value))
+						: value;
+				}
+			} else if (type == 2 && tag == 0) {
+				pendingUsage = value;
+				pendingUsageValid = true;
+			} else if (type == 0 && tag == 8 && rid == DRC_TOUCH_RID_ABS_MOUSE) {
+				if (pendingUsageValid && pendingUsage == 0x30) {
+					axisX = value; haveX = true;
+					axisXMin = logMin; axisXMax = logMax;
+				} else if (pendingUsageValid && pendingUsage == 0x31) {
+					axisY = value; haveY = true;
+					axisYMin = logMin; axisYMax = logMax;
+				} else if (pendingUsageValid && pendingUsage == 0x38) {
+					wheelFlags = value; haveWheel = true;
+				} else if (pendingUsageValid && pendingUsage == 0x0238) {
+					panFlags = value; havePan = true;
+				}
+			}
+			i += 1 + sz;
+		}
+		auto isAbsolute = [](uint32_t flags) {
+			// Data, Variable, Absolute: relative bit (0x04) clear,
+			// variable bit (0x02) set.
+			return (flags & 0x04) == 0 && (flags & 0x02) != 0;
+		};
+		auto isRelative = [](uint32_t flags) {
+			return (flags & 0x04) != 0 && (flags & 0x08) == 0;
+		};
+		assert(haveX && haveY && haveWheel && havePan);
+		assert(isAbsolute(axisX) && isAbsolute(axisY));
+		assert(isRelative(wheelFlags) && isRelative(panFlags));
+		assert(seenMin);
+		assert(axisXMin == 0 && axisYMin == 0);
+		assert(axisXMax == DRC_TOUCH_MAX_X);
+		assert(axisYMax == DRC_TOUCH_MAX_Y);
 	}
 
 	printf("PASS magnet input suite descriptor repair\n");

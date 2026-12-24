@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.11
+
+Use with WhateverXe Graphics 0.4.5.
+
+This release is for the Huawei MateBook E 2022.
+
+### Changed
+
+- The built-in touch panel now behaves like a tablet touch screen: the pointer moves to the finger, a single finger taps and drags, and two fingers scroll vertically and horizontally. The relative pointer behaviour of 0.8.10 is still available with `-wex-drc-panel-relative`.
+
 ## 0.8.10
 
 Use with WhateverXe Graphics 0.4.5.

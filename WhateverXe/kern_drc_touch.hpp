@@ -8,12 +8,13 @@
 //  composite device (12d1:10b8). This module owns every IOHIDFamily hook that
 //  the device needs:
 //
-//    1. HID report descriptor repair. The panel descriptor is extended with a
-//       native Mouse collection, the trackpad descriptor gets its 255 logical
-//       maximum clamped and its mouse collection upgraded to six buttons plus
-//       wheel and AC pan.
-//    2. Report translation. The panel reports are rewritten in place into a
-//       relative mouse report, the trackpad reports are forwarded to
+//    1. HID report descriptor repair. The panel descriptor is replaced with a
+//       native absolute Mouse collection (or extended with a relative Mouse
+//       collection when -wex-drc-panel-relative is set); the trackpad descriptor
+//       gets its 255 logical maximum clamped and its mouse collection upgraded
+//       to six buttons plus wheel and AC pan.
+//    2. Report translation. The panel reports are rewritten in place into an
+//       absolute mouse report, the trackpad reports are forwarded to
 //       VoodooInput 1.1.7 as an Apple Magic Trackpad 2.
 //    3. A VoodooInput nub, so the trackpad is seen as a native trackpad and
 //       the system provides the multi finger gestures.
