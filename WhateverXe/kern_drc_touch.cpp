@@ -21,7 +21,6 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
-#include <IOKit/hid/IOHIDEventService.h>
 // IOService::getPlatform() returns an IOPlatformExpert. The full class
 // definition is needed to attach a nub to it, the forward declaration in
 // IOService.h is not enough.
@@ -93,8 +92,7 @@
 // [23]=coordClamped [24]=foreignRejected [25]=panelDeviceSeen
 // [26]=lastDeltaX [27]=lastDeltaY [28]=lastButton [29]=tracking
 // [30]=primaryUsage [31]=primaryUsagePage
-// [32]=absoluteEvents [33]=absoluteServiceReady [34]=lastAbsX [35]=lastAbsY
-static uint32_t drcTouchDiag[36] {};
+static uint32_t drcTouchDiag[32] {};
 
 // Raw bytes of the most recent touch panel report, for offline inspection.
 static uint32_t drcTouchRaw[32] {};
@@ -114,109 +112,10 @@ static mach_vm_address_t drcOrgIfaceHandleRep = 0;
 
 static bool drcTouchArmed = false;
 
-// Boot arguments. The panel can be disabled entirely, or forced back to the
-// relative mouse mode of 0.8.8 when the absolute pointer is not suitable.
-//   -wex-no-panel            never translate the panel reports
-//   -wex-drc-panel-relative  use the relative mouse instead of the absolute pointer
+// Boot argument to disable the touch panel translation entirely, useful to
+// isolate a problem with the panel path.
+//   -wex-no-panel  never translate the panel reports
 static bool drcPanelDisabled = false;
-static bool drcPanelRelative = false;
-
-// Whether the panel is driven through the absolute pointer service. It is the
-// default, and falls back to the relative mouse when the service is not ready.
-static bool drcPanelAbsolute() {
-	return !drcPanelDisabled && !drcPanelRelative;
-}
-
-// The virtual absolute pointer service. Apple's IOHIDEventDriver ignores
-// absolute X/Y on a Mouse collection, so the panel cannot drive the cursor by
-// a rewritten HID report. An IOHIDEventService can dispatch absolute pointer
-// events directly, with the AffixToScreen option that binds the coordinates to
-// the workspace instead of treating them as relative movement.
-class DRCAbsolutePointer : public IOHIDEventService {
-	OSDeclareDefaultStructors(DRCAbsolutePointer)
-public:
-	bool init(OSDictionary *properties = 0) APPLE_KEXT_OVERRIDE;
-	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-
-	// Called from the report hook with coordinates in the workspace bounds.
-	void dispatchPanel(uint64_t ts, SInt32 x, SInt32 y, IOGBounds *bounds, UInt32 btn);
-};
-OSDefineMetaClassAndStructors(DRCAbsolutePointer, IOHIDEventService)
-
-bool DRCAbsolutePointer::init(OSDictionary *properties) {
-	if (!IOHIDEventService::init(properties))
-		return false;
-	setProperty("PrimaryUsagePage", 1U, 32);
-	setProperty("PrimaryUsage", 1U, 32);
-	return true;
-}
-
-bool DRCAbsolutePointer::start(IOService *provider) {
-	if (!IOHIDEventService::start(provider))
-		return false;
-	setName("DRCAbsolutePointer");
-	return true;
-}
-
-void DRCAbsolutePointer::dispatchPanel(uint64_t ts, SInt32 x, SInt32 y, IOGBounds *bounds, UInt32 btn) {
-	AbsoluteTime at = static_cast<AbsoluteTime>(ts);
-	dispatchAbsolutePointerEvent(at, x, y, bounds, btn, true, 0, 0, 255,
-		kHIDDispatchOptionPointerNoAcceleration | kHIDDispatchOptionPointerAffixToScreen);
-}
-
-// Publish the virtual absolute pointer on the first panel report. The service
-// is kept for the lifetime of the module, like the trackpad nub.
-static DRCAbsolutePointer *drcAbsolutePointer = nullptr;
-
-static DRCAbsolutePointer *drcPublishAbsolutePointer() {
-	if (drcAbsolutePointer)
-		return drcAbsolutePointer;
-	auto plat = IOService::getPlatform();
-	if (!plat)
-		return nullptr;
-	auto svc = new DRCAbsolutePointer;
-	if (!svc)
-		return nullptr;
-	if (!svc->init()) {
-		svc->release();
-		return nullptr;
-	}
-	if (!svc->attach(plat)) {
-		svc->release();
-		return nullptr;
-	}
-	svc->registerService();
-	drcAbsolutePointer = svc;
-	drcTouchDiag[33] = 1;
-	return svc;
-}
-
-// Dispatch a panel contact as an absolute pointer event. The panel coordinates
-// are mapped linearly into the workspace bounds; the bounds can start at a
-// negative coordinate in a multi display layout.
-static void drcDispatchAbsolute(uint64_t ts, int x, int y, UInt32 btn) {
-	auto svc = drcPublishAbsolutePointer();
-	if (!svc)
-		return;
-	IOGBounds fallback {0, 2560, 0, 1600};
-	IOGBounds *bounds = &fallback;
-	const int width = static_cast<int>(bounds->maxx) - static_cast<int>(bounds->minx);
-	const int height = static_cast<int>(bounds->maxy) - static_cast<int>(bounds->miny);
-	SInt32 ax = static_cast<SInt32>(bounds->minx);
-	SInt32 ay = static_cast<SInt32>(bounds->miny);
-	if (width > 0) {
-		const long long scaled = static_cast<long long>(x) * width / DRC_TOUCH_MAX_X;
-		ax += static_cast<SInt32>(scaled);
-	}
-	if (height > 0) {
-		const long long scaled = static_cast<long long>(y) * height / DRC_TOUCH_MAX_Y;
-		ay += static_cast<SInt32>(scaled);
-	}
-	svc->dispatchPanel(ts, ax, ay, bounds, btn);
-	drcTouchDiag[32]++;
-	drcTouchDiag[34] = static_cast<uint32_t>(ax);
-	drcTouchDiag[35] = static_cast<uint32_t>(ay);
-}
 
 // The report id that carries the synthesised absolute mouse report.
 static uint8_t drcTouchMouseRID = 0;
@@ -252,11 +151,6 @@ struct DRCConsumedReport {
 	size_t len;
 };
 static DRCConsumedReport drcLastConsumedPad {nullptr, 0, 0};
-
-// The absolute path leaves the panel report untouched, so the device and the
-// interface hook both see the same RID 1 frame. This one-shot record prevents a
-// second absolute event for the same frame.
-static DRCConsumedReport drcLastDispatchedTouch {nullptr, 0, 0};
 
 // Remember a service whose report descriptor was rebuilt. The reference is
 // kept for the lifetime of the module.
@@ -1381,16 +1275,11 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 		return false;
 	// The identity check is a pointer comparison against the services recorded
 	// while their descriptors were parsed. It never touches the registry lock.
-	// A HID report reaches both the device and the interface hook; the one-shot
-	// record makes the absolute path dispatch only once for the same frame.
-	if (drcLastDispatchedTouch.report == report && drcLastDispatchedTouch.ts == ts &&
-	    drcLastDispatchedTouch.len == len)
-		return false;
 	if (drcCachedRole(dev) != kDRCRolePanel) {
 		__atomic_fetch_add(&drcTouchDiag[24], 1, __ATOMIC_RELAXED);
 		return false;
 	}
-	if (!drcPanelAbsolute() && !drcTouchMouseRID)
+	if (!drcTouchMouseRID)
 		return false;
 
 	uint8_t buf[64] {};
@@ -1549,33 +1438,8 @@ static bool drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDescriptor *
 			__atomic_fetch_add(&drcTouchDiag[13], 1, __ATOMIC_RELAXED);
 	}
 
-	const bool wasTouching = drcTouchPrevCount > 0;
 	drcTouchPrevCount = n;
 	btn = drcTouchButtonDown ? 1 : 0;
-
-	if (drcPanelAbsolute()) {
-		// Absolute pointer mode. The first contact is mapped to the workspace
-		// and dispatched for every touched frame. The release frame is sent at
-		// the last position so the button goes up. An idle frame sends nothing.
-		// The relative fallback below is kept for the bootarg.
-		if (n > 0) {
-			drcTouchLastX = fx[0];
-			drcTouchLastY = fy[0];
-			drcDispatchAbsolute(ts, fx[0], fy[0], btn);
-		} else if (wasTouching) {
-			drcDispatchAbsolute(ts, drcTouchLastX, drcTouchLastY, btn);
-		}
-		drcTouchDiag[8] = drcTouchLastX;
-		drcTouchDiag[9] = drcTouchLastY;
-		drcTouchDiag[28] = btn;
-		drcTouchDiag[29] = drcTouchTracking ? 1U : 0U;
-		drcLastDispatchedTouch = {report, ts, len};
-		__atomic_fetch_add(&drcTouchDiag[7], 1, __ATOMIC_RELAXED);
-		outRet = kIOReturnSuccess;
-		(void)wheel;
-		(void)pan;
-		return true;
-	}
 
 	// The last position is kept for the diagnostics.
 	if (haveTrack) {
@@ -1745,7 +1609,6 @@ void DRCTouch::init() {
 		return;
 	drcTouchArmed = true;
 	PE_parse_boot_argn("-wex-no-panel", &drcPanelDisabled, sizeof(drcPanelDisabled));
-	PE_parse_boot_argn("-wex-drc-panel-relative", &drcPanelRelative, sizeof(drcPanelRelative));
 
 	// The module is harmless on other hardware, the hooks only act on the
 	// matching vendor and product identifiers.

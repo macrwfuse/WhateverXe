@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.10
+
+Use with WhateverXe Graphics 0.4.5.
+
+This release is for the Huawei MateBook E 2022.
+
+### Fixed
+
+- Fix the 0.8.9 release failing to load on some systems, which left the display, keyboard, mouse and touchpad inactive. The touch panel uses the relative pointer behaviour of 0.8.8 again.
+- Fix the touch panel of the magnet input suite causing system-wide input lag even when the screen was not touched. The global HID hooks now reject unrelated reports by length and report id and identify the panel and the touchpad by cached device identity, without a property lookup on every frame.
+
+### Changed
+
+- Add `-wex-no-panel` to disable the touch panel translation.
+
 ## 0.8.9
 
 Use with WhateverXe Graphics 0.4.5.
