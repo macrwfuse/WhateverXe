@@ -5,6 +5,10 @@ permissions:
   contents: read
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, macos-15, macos-latest, macos-13]
+    runs-on: ${{ matrix.os }}
     steps:
-      - run: echo "ubuntu runner OK"
+      - run: echo "${{ matrix.os }} runner OK"
