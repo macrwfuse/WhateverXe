@@ -60,6 +60,7 @@ def main():
         extract(source, r'static uint8_t drcPickMouseReportID\(.*?\n\}'),
         extract(source, r'static size_t drcBuildMouseCollection\(.*?\n\}'),
         extract(source, r'static bool drcRebuildTouchDescriptor\(.*?\n\}'),
+        extract(source, r'static bool drcIsPanelDescriptor\(const uint8_t \*buf, size_t len\) \{.*?\n\}'),
         extract(source, r'static bool drcBuildAbsMouseDescriptor\(.*?\n\}'),
         extract(source, r'static uint32_t drcPatchLogicalMax\(.*?\n\}'),
         extract(source, r'static uint32_t drcPatchTrackpadMouse\(.*?\n\}'),
@@ -642,8 +643,12 @@ int main() {
 	// The default replaces the panel descriptor with a clean 75 byte native
 	// absolute mouse collection, report id 0x0E. The digitizer and vendor
 	// collections are gone, so the mouse is the primary and only collection.
+	//
+	// The replacement is guarded by the digitizer signature of the panel, so
+	// the real descriptor of the device is used here. A zeroed buffer is not
+	// the panel and must not be replaced.
 	{
-		std::vector<uint8_t> abs(364, 0);
+		std::vector<uint8_t> abs = panel;
 		size_t absLen = 0;
 		assert(drcBuildAbsMouseDescriptor(abs.data(), abs.size(), absLen));
 		assert(absLen == 75);
@@ -744,6 +749,51 @@ int main() {
 		assert(axisXMin == 0 && axisYMin == 0);
 		assert(axisXMax == DRC_TOUCH_MAX_X);
 		assert(axisYMax == DRC_TOUCH_MAX_Y);
+	}
+
+	// The absolute mouse replacement must only touch the touch panel.
+	//
+	// The magnet input suite is a composite device, the touch panel and the
+	// precision touchpad share the vendor and the product identifiers. The
+	// parse hook runs for both interfaces, so the replacement has to tell
+	// them apart by the descriptor itself. Replacing the touchpad descriptor
+	// as well would take away its pointer, its wheel and its gesture
+	// collection.
+	{
+		// The descriptor of the touchpad, taken from the device.
+		std::vector<uint8_t> live;
+		{
+			std::string hex(kPadHex);
+			for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+				const std::string byte = hex.substr(i, 2);
+				live.push_back(static_cast<uint8_t>(std::stoul(byte, nullptr, 16)));
+			}
+		}
+		assert(live.size() == 679);
+
+		// The touchpad descriptor is not replaced.
+		std::vector<uint8_t> untouched = live;
+		size_t untouchedLen = 0;
+		assert(!drcBuildAbsMouseDescriptor(untouched.data(), untouched.size(), untouchedLen));
+		assert(untouchedLen == 0);
+		assert(std::memcmp(untouched.data(), live.data(), live.size()) == 0);
+
+		// The relative fallback must not touch it either.
+		std::vector<uint8_t> relative = live;
+		size_t relativeLen = 0;
+		assert(!drcRebuildTouchDescriptor(relative.data(), relative.size(), relativeLen));
+		assert(std::memcmp(relative.data(), live.data(), live.size()) == 0);
+
+		// The touchpad keeps its own in place mouse upgrade, so its pointer
+		// still carries a wheel and an AC pan.
+		std::vector<uint8_t> upgraded = live;
+		assert(drcPatchTrackpadMouse(upgraded.data(), upgraded.size()) == 1);
+
+		// The panel descriptor is replaced.
+		std::vector<uint8_t> replaced = panel;
+		size_t replacedLen = 0;
+		assert(drcBuildAbsMouseDescriptor(replaced.data(), replaced.size(), replacedLen));
+		assert(replacedLen == 75);
 	}
 
 	printf("PASS magnet input suite descriptor repair\n");

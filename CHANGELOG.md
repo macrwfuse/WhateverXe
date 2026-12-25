@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.12
+
+Use with WhateverXe Graphics 0.4.5.
+
+This release is for the Huawei MateBook E 2022.
+
+### Fixed
+
+- Fix the 0.8.11 release taking away the pointer of the magnet keyboard and the precision touchpad. The keyboard, the touchpad and the touch panel share one composite device, and the absolute mouse replacement of the touch panel was applied to every interface of the device. The replacement is now limited to the descriptor that declares the touch panel, so the keyboard and the touchpad work again.
+
 ## 0.8.11
 
 Use with WhateverXe Graphics 0.4.5.

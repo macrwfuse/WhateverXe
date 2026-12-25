@@ -715,6 +715,28 @@ static bool drcRebuildTouchDescriptor(uint8_t *buf, size_t len, size_t &outLen) 
 	return true;
 }
 
+// Whether a descriptor is the one of the touch panel.
+//
+// The magnet input suite is a composite device. Its touch panel interface
+// declares a Windows Touch Screen digitizer, and its precision touchpad
+// interface declares a touch pad. Both interfaces belong to the same vendor
+// and product, so the vendor identifiers alone do not tell them apart.
+//
+// The panel descriptor starts with the digitizer signature:
+//
+//   05 0D  Usage Page (Digitizer)
+//   09 04  Usage (Touch Screen)
+//   A1 01  Collection (Application)
+//
+// The touchpad descriptor starts with 05 01 09 06 (Generic Desktop, Touch
+// Pad) and is never mistaken for the panel.
+static bool drcIsPanelDescriptor(const uint8_t *buf, size_t len) {
+	return buf && len >= 6 &&
+	       buf[0] == 0x05 && buf[1] == 0x0D &&
+	       buf[2] == 0x09 && buf[3] == 0x04 &&
+	       buf[4] == 0xA1 && buf[5] == 0x01;
+}
+
 // Replace the touch panel report descriptor with a native absolute mouse.
 //
 // The panel's original descriptor declares a Windows Touch Screen digitizer
@@ -737,6 +759,10 @@ static bool drcRebuildTouchDescriptor(uint8_t *buf, size_t len, size_t &outLen) 
 //
 // The descriptor is 75 bytes, shorter than the 364 byte original, so it fits
 // in the caller's buffer without moving any data.
+//
+// Only the descriptor of the touch panel is replaced. The touchpad interface
+// of the same composite device carries its own descriptor, and replacing it
+// as well would take away its pointer, its wheel and its gesture collection.
 static bool drcBuildAbsMouseDescriptor(uint8_t *buf, size_t cap, size_t &outLen) {
 	static constexpr uint8_t kIf0AbsMouse[75] {
 		0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, // Usage Page (GD), Usage (Mouse), Collection (Application)
@@ -757,6 +783,8 @@ static bool drcBuildAbsMouseDescriptor(uint8_t *buf, size_t cap, size_t &outLen)
 		0xC0, 0xC0                          // End Collection, End Collection
 	};
 	if (!buf || cap < sizeof(kIf0AbsMouse))
+		return false;
+	if (!drcIsPanelDescriptor(buf, cap))
 		return false;
 	memcpy(buf, kIf0AbsMouse, sizeof(kIf0AbsMouse));
 	outLen = sizeof(kIf0AbsMouse);
