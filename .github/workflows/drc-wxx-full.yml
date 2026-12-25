@@ -46,9 +46,10 @@ jobs:
           ln -s "$GITHUB_WORKSPACE/build/dependencies/Lilu/Lilu/Library" Lilu.kext/Contents/Resources/Library
       - name: CPU tests
         run: python3 tools/test.py
-      - name: Build DEBUG
-        run: python3 tools/build.py --output build/DEBUG
       - name: Build RELEASE
+        # Only the RELEASE configuration is packaged. The DEBUG build is
+        # dropped here: the shared Intel runners are contended and a second
+        # configuration pushes the job past the preemption window.
         run: python3 tools/build.py --release --output build/RELEASE
       - name: Verify no unresolved C++ runtime symbols
         shell: bash
