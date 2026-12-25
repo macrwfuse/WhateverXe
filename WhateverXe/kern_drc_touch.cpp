@@ -14,6 +14,7 @@
 //
 
 #include "kern_drc_touch.hpp"
+#include "kern_drc_touch_gesture.hpp"
 #include <Headers/kern_util.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_iokit.hpp>
@@ -97,7 +98,9 @@
 // [23]=coordClamped [24]=foreignRejected [25]=panelDeviceSeen
 // [26]=lastDeltaX [27]=lastDeltaY [28]=lastButton [29]=tracking
 // [30]=primaryUsage [31]=primaryUsagePage
-static uint32_t drcTouchDiag[32] {};
+// [32]=panelMt2Gestures [33]=panelMt2Events [34]=panelMt2NubState
+// [35]=panelMt2LastContacts
+static uint32_t drcTouchDiag[36] {};
 
 // Raw bytes of the most recent touch panel report, for offline inspection.
 static uint32_t drcTouchRaw[32] {};
@@ -125,6 +128,12 @@ static bool drcPanelDisabled = false;
 // Boot argument to keep the old relative mouse behaviour of the touch panel.
 //   -wex-drc-panel-relative  use the relative mouse fallback
 static bool drcPanelRelative = false;
+
+// Boot argument to disable the multi finger gesture bridge of the touch
+// panel. The panel then behaves like in 0.8.11: two contacts scroll through
+// the mouse wheel of the absolute mouse.
+//   -wex-drc-panel-no-mt2  no VoodooInput gestures from the touch panel
+static bool drcPanelNoMt2 = false;
 
 // The report id that carries the synthesised absolute mouse report.
 static uint8_t drcTouchMouseRID = 0;
@@ -241,6 +250,14 @@ static bool drcTouchWasMulti = false;
 
 static inline int8_t drcClampI8(int v) {
 	return static_cast<int8_t>(v < -127 ? -127 : (v > 127 ? 127 : v));
+}
+
+// The monotonic uptime of the system, the timestamp of the VoodooInput
+// events.
+static uint64_t drcUptime() {
+	uint64_t t = 0;
+	clock_get_uptime(&t);
+	return t;
 }
 
 // Clamp a displacement to the signed 16 bit range of the mouse axes.
@@ -1311,6 +1328,114 @@ static DRCPadResult drcTranslatePadReport(void *dev, uint64_t ts, IOMemoryDescri
 	return DRCPadForwarded;
 }
 
+#pragma mark - Touch panel multi finger gestures
+
+// The VoodooInput nub of the touch panel.
+//
+// While two or more fingers are on the panel, the frames are handed to
+// VoodooInput as an Apple Magic Trackpad 2, so the system provides the same
+// multi finger gestures as for the precision touchpad: two finger scroll,
+// pinch, Mission Control, Spaces and Show Desktop. The single finger
+// behaviour stays the absolute mouse.
+//
+// The panel is 257 x 160 mm and reports a 25600 x 16000 grid, so the nub
+// declares the physical size of the panel, not the size of a trackpad. The
+// gestures are scale invariant, so the larger surface only changes how far a
+// finger has to travel.
+static IOService *drcPanelMt2Nub = nullptr;
+
+// The multi finger state of the touch panel.
+static DRCTouchGesture::MultiFingerEngine drcPanelMt2 {};
+
+// Publish the nub VoodooInput attaches to for the touch panel gestures.
+//
+// The nub is created when the first multi finger frame arrives, so
+// VoodooInput has been loaded already and matches the service on
+// publication.
+static void drcPublishPanelMt2Nub() {
+	if (drcPanelMt2Nub)
+		return;
+	auto plat = IOService::getPlatform();
+	if (!plat)
+		return;
+	auto dict = OSDictionary::withCapacity(8);
+	if (!dict)
+		return;
+	dict->setObject("VoodooInputSupported", kOSBooleanTrue);
+	auto setU32 = [&](const char *k, uint32_t v) {
+		if (auto n = OSNumber::withNumber(static_cast<unsigned long long>(v), 32)) {
+			dict->setObject(k, n);
+			n->release();
+		}
+	};
+	setU32("IOFBTransform", 0);
+	setU32("Logical Max X", DRC_TOUCH_MAX_X);
+	setU32("Logical Max Y", DRC_TOUCH_MAX_Y);
+	// 257.00 mm x 160.00 mm, the physical surface of the panel in 0.01 mm.
+	setU32("Physical Max X", 25700);
+	setU32("Physical Max Y", 16000);
+	if (auto s = OSString::withCString("Huawei MateBook E Touch Panel")) {
+		dict->setObject("Product", s);
+		s->release();
+	}
+	auto nub = new IOService;
+	if (nub) {
+		if (nub->init(dict)) {
+			nub->setName("DRCTouchMt2Nub");
+			if (nub->attach(plat)) {
+				nub->registerService();
+				drcPanelMt2Nub = nub;
+				drcTouchDiag[34] = 1;
+			} else {
+				nub->release();
+			}
+		} else {
+			nub->release();
+		}
+	}
+	dict->release();
+}
+
+// Hand one multi finger frame of the touch panel to VoodooInput.
+//
+// The event is built by the gesture engine on the stack of this dedicated
+// noinline function, so the hot path frame stays inside the stack budget.
+__attribute__((noinline))
+static bool drcPanelMt2Dispatch(int n, const uint16_t *fx, const uint16_t *fy, const uint8_t *cid,
+	uint64_t nowAbs) {
+	DRCTouchGesture::VoodooInputEvent evt {};
+	if (!drcPanelMt2.processGesture(n, fx, fy, cid, nowAbs, &evt))
+		return false;
+	if (!drcPanelMt2Nub)
+		drcPublishPanelMt2Nub();
+	if (!drcPanelMt2Nub || drcPanelMt2Nub->getClient() == nullptr)
+		return false;
+	drcPanelMt2Nub->messageClients(DRCTouchGesture::kVoodooMessage, &evt);
+	return true;
+}
+
+// Hand the final lift off of a gesture to VoodooInput, same shape as above.
+__attribute__((noinline))
+static bool drcPanelMt2Lift(uint64_t nowAbs) {
+	DRCTouchGesture::VoodooInputEvent evt {};
+	if (!drcPanelMt2.buildLiftOff(nowAbs, &evt))
+		return false;
+	if (!drcPanelMt2Nub || drcPanelMt2Nub->getClient() == nullptr)
+		return false;
+	drcPanelMt2Nub->messageClients(DRCTouchGesture::kVoodooMessage, &evt);
+	return true;
+}
+
+// Extract the contact identifiers of a panel frame.
+//
+// The contact identifier is the second byte of the six byte contact slot.
+static void drcPanelContactIds(const uint8_t *buf, int n, uint8_t *cid) {
+	for (int k = 0; k < n; ++k) {
+		const size_t off = 1 + static_cast<size_t>(k) * 6;
+		cid[k] = buf[off + 1];
+	}
+}
+
 #pragma mark - Report translation
 
 // Cheap pre-filter shared by every hook, before any device identity check.
@@ -1344,14 +1469,19 @@ static bool drcClassifyReport(IOMemoryDescriptor *report, size_t &len, uint8_t &
 //
 // A single contact reports its absolute position and presses the left button,
 // so the pointer moves to the finger and a tap clicks at that position. Two
-// contacts report the centre of the pair and produce wheel and pan from the
-// movement of the centre, without pressing the button. A contact that follows
-// a two finger scroll does not click.
+// or more contacts run a multi finger gesture through VoodooInput, the mouse
+// sees no frame while the gesture runs, so the pointer does not jump and the
+// fingers are not read as a scroll of the mouse wheel. When the gesture
+// bridge is disabled, two contacts fall back to the behaviour of 0.8.11: the
+// centre of the pair produces wheel and pan from the movement of the centre,
+// without pressing the button. A contact that follows a two finger scroll
+// does not click.
 //
 // The report is written back in the same buffer, so the caller passes it on to
-// the original handleReportWithTime.
+// the original handleReportWithTime. The buffer of the frame is needed for
+// the contact identifiers of the gesture, so it is passed in as well.
 static bool drcTranslateTouchAbsolute(IOMemoryDescriptor *report, size_t len,
-	const uint16_t *fx, const uint16_t *fy, int n) {
+	const uint8_t *buf, const uint16_t *fx, const uint16_t *fy, int n) {
 	uint8_t out[64] {};
 	bool emit = false;
 	uint8_t btn = 0;
@@ -1359,12 +1489,46 @@ static bool drcTranslateTouchAbsolute(IOMemoryDescriptor *report, size_t len,
 	int wheel = 0, pan = 0;
 
 	if (n == 1) {
+		// A single contact after a gesture is the trailing finger. The
+		// gesture is closed with the lift off event, the trailing finger
+		// drives the mouse again.
+		if (drcPanelMt2.hasActive()) {
+			drcPanelMt2Lift(drcUptime());
+			drcTouchDiag[34] = drcPanelMt2Nub && drcPanelMt2Nub->getClient() ? 3U : 2U;
+		}
 		ox = fx[0];
 		oy = fy[0];
 		drcTouchLastX = ox;
 		drcTouchLastY = oy;
 		btn = drcTouchWasMulti ? 0 : 1;
 		emit = true;
+	} else if (n >= 2 && !drcPanelNoMt2) {
+		// The gesture runs, VoodooInput owns the contacts. No mouse frame is
+		// written, so the pointer stays still and the wheel is not driven.
+		uint8_t cid[5] {};
+		drcPanelContactIds(buf, n, cid);
+		const bool sent = drcPanelMt2Dispatch(n, fx, fy, cid, drcUptime());
+		drcTouchDiag[32] = drcPanelMt2.gestureCount;
+		drcTouchDiag[33] = drcPanelMt2.mt2Events;
+		drcTouchDiag[35] = static_cast<uint32_t>(n);
+		drcTouchWasMulti = true;
+		drcTouchPrevCount = n;
+		if (drcTouchButtonDown) {
+			// A drag that turned into a gesture releases the button with
+			// one final mouse frame.
+			drcTouchButtonDown = false;
+			out[0] = DRC_TOUCH_RID_ABS_MOUSE;
+			out[1] = 0;
+			out[2] = static_cast<uint8_t>(drcTouchLastX & 0xFF);
+			out[3] = static_cast<uint8_t>((drcTouchLastX >> 8) & 0xFF);
+			out[4] = static_cast<uint8_t>(drcTouchLastY & 0xFF);
+			out[5] = static_cast<uint8_t>((drcTouchLastY >> 8) & 0xFF);
+			report->writeBytes(0, out, len);
+			__atomic_fetch_add(&drcTouchDiag[7], 1, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&drcTouchDiag[12], 1, __ATOMIC_RELAXED);
+		}
+		(void)sent;
+		return false; // consumed: no mouse frame for a gesture frame
 	} else if (n >= 2) {
 		drcTouchWasMulti = true;
 		const int cx = (static_cast<int>(fx[0]) + static_cast<int>(fx[1])) / 2;
@@ -1407,6 +1571,13 @@ static bool drcTranslateTouchAbsolute(IOMemoryDescriptor *report, size_t len,
 		emit = (drcTouchPrevCount < 2 || wheel != 0 || pan != 0);
 	} else if (drcTouchPrevCount > 0) {
 		// All fingers lifted, release the button at the last position.
+		if (drcPanelMt2.hasActive()) {
+			// The gesture ends, VoodooInput sees the lift off.
+			drcPanelMt2Lift(drcUptime());
+			drcTouchDiag[34] = drcPanelMt2Nub && drcPanelMt2Nub->getClient() ? 3U : 2U;
+			drcTouchDiag[32] = drcPanelMt2.gestureCount;
+			drcTouchDiag[33] = drcPanelMt2.mt2Events;
+		}
 		btn = 0;
 		drcTouchWasMulti = false;
 		drcTouchScrollAccX = 0;
@@ -1540,7 +1711,7 @@ static DRCTouchResult drcTranslateTouchReport(void *dev, uint64_t ts, IOMemoryDe
 
 	if (!drcPanelRelative) {
 		drcLastTranslatedTouch = {report, ts, len};
-		const bool emit = drcTranslateTouchAbsolute(report, len, fx, fy, n);
+		const bool emit = drcTranslateTouchAbsolute(report, len, buf, fx, fy, n);
 		outRet = kIOReturnSuccess;
 		(void)ts;
 		(void)opts;
@@ -1832,6 +2003,7 @@ void DRCTouch::init() {
 	drcTouchArmed = true;
 	PE_parse_boot_argn("-wex-no-panel", &drcPanelDisabled, sizeof(drcPanelDisabled));
 	PE_parse_boot_argn("-wex-drc-panel-relative", &drcPanelRelative, sizeof(drcPanelRelative));
+	PE_parse_boot_argn("-wex-drc-panel-no-mt2", &drcPanelNoMt2, sizeof(drcPanelNoMt2));
 
 	// The module is harmless on other hardware, the hooks only act on the
 	// matching vendor and product identifiers.

@@ -73,8 +73,22 @@ def main():
     # The default panel path is the native absolute mouse, gated by the
     # relative fallback boot argument.
     assert 'if (!drcPanelRelative) {' in source
-    assert 'drcTranslateTouchAbsolute(report, len, fx, fy, n)' in source
+    assert 'drcTranslateTouchAbsolute(report, len, buf, fx, fy, n)' in source
     assert 'PE_parse_boot_argn("-wex-drc-panel-relative"' in source
+    # The multi finger gestures of the panel are handed to VoodooInput. A
+    # frame with two or more contacts must not write a mouse frame, or the
+    # pointer would jump and the wheel would scroll with every finger.
+    assert 'drcPanelMt2Dispatch(n, fx, fy, cid, drcUptime())' in source
+    assert 'drcPanelMt2Lift(drcUptime())' in source
+    # The gesture branch takes over every frame with two or more contacts
+    # unless the boot argument disabled the bridge.
+    assert '} else if (n >= 2 && !drcPanelNoMt2) {' in source
+    assert 'return false; // consumed: no mouse frame for a gesture frame' in source
+    assert 'PE_parse_boot_argn("-wex-drc-panel-no-mt2"' in source
+    assert 'nub->setName("DRCTouchMt2Nub")' in source
+    gesture_hpp = (ROOT/'WhateverXe/kern_drc_touch_gesture.hpp').read_text(encoding='utf-8')
+    assert 'static_assert(sizeof(VoodooInputEvent) == 576' in gesture_hpp
+    assert 'kVoodooMessage = 0x3039U' in gesture_hpp
     code = r'''
 #include <cassert>
 #include <cstdint>
@@ -811,6 +825,141 @@ int main() {
                         '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                         '-I'+str(directory), str(cpp), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
+        run_gesture_test(directory)
+
+
+def run_gesture_test(directory):
+    """Replay the multi finger gesture engine of the touch panel.
+
+    The engine lives in its own header and is pure C++17, so it is compiled
+    directly and checked against the frame sequences the panel sends.
+    """
+    hpp = (ROOT/'WhateverXe/kern_drc_touch_gesture.hpp').read_text(encoding='utf-8')
+    gesture = directory/'gesture.hpp'
+    gesture.write_text(hpp, encoding='utf-8')
+    code = r'''
+#include "gesture.hpp"
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+
+using DRCTouchGesture::MultiFingerEngine;
+using DRCTouchGesture::VoodooInputEvent;
+using DRCTouchGesture::kVoodooTransducerFinger;
+
+// Two fingers go down, one frame per contact is emitted, the movement of a
+// finger is measured from its own last position and a lifted finger is
+// reported inactive before the gesture closes.
+int main() {
+    MultiFingerEngine e;
+    VoodooInputEvent out {};
+
+    // Two contacts down. Both are new, so the previous coordinates carry the
+    // current ones and no displacement is synthesized.
+    {
+        const uint16_t fx[2] { 1000, 2000 };
+        const uint16_t fy[2] { 500, 600 };
+        const uint8_t cid[2] { 1, 2 };
+        assert(e.processGesture(2, fx, fy, cid, 100, &out));
+        assert(out.contact_count == 2);
+        assert(out.transducers[0].isTransducerActive);
+        assert(out.transducers[1].isTransducerActive);
+        assert(out.transducers[0].secondaryId == 1);
+        assert(out.transducers[1].secondaryId == 2);
+        assert(out.transducers[0].type == kVoodooTransducerFinger);
+        assert(out.transducers[0].currentCoordinates.x == 1000);
+        assert(out.transducers[0].currentCoordinates.y == 500);
+        assert(out.transducers[0].previousCoordinates.x == 1000);
+        assert(out.transducers[0].previousCoordinates.y == 500);
+        assert(!out.transducers[0].isPhysicalButtonDown);
+        assert(e.gestureCount == 1);
+        assert(e.mt2Events == 1);
+        assert(e.hasActive());
+    }
+
+    // The fingers moved. The previous coordinates of each contact are its
+    // own last position, so VoodooInput measures the movement per finger.
+    {
+        const uint16_t fx[2] { 1200, 2100 };
+        const uint16_t fy[2] { 520, 640 };
+        const uint8_t cid[2] { 1, 2 };
+        assert(e.processGesture(2, fx, fy, cid, 200, &out));
+        assert(out.contact_count == 2);
+        assert(out.transducers[0].previousCoordinates.x == 1000);
+        assert(out.transducers[0].previousCoordinates.y == 500);
+        assert(out.transducers[0].currentCoordinates.x == 1200);
+        assert(out.transducers[1].previousCoordinates.x == 2000);
+        assert(out.transducers[1].currentCoordinates.x == 2100);
+        assert(e.mt2Events == 2);
+        // The finger type of a contact is preserved across frames.
+        const uint32_t ft = out.transducers[0].fingerType;
+        const uint16_t fx2[2] { 1250, 2100 };
+        const uint16_t fy2[2] { 530, 640 };
+        const uint8_t cid2[2] { 1, 2 };
+        assert(e.processGesture(2, fx2, fy2, cid2, 300, &out));
+        assert(out.transducers[0].fingerType == ft);
+        assert(e.mt2Events == 3);
+    }
+
+    // A single contact is not a gesture frame. The kernel closes the
+    // gesture with the lift off event instead, so every tracked finger is
+    // reported inactive at its last position.
+    {
+        const uint16_t fx[1] { 1250 };
+        const uint16_t fy[1] { 530 };
+        const uint8_t cid[1] { 1 };
+        assert(!e.processGesture(1, fx, fy, cid, 400, &out));
+        assert(e.hasActive());
+        assert(e.buildLiftOff(450, &out));
+        assert(out.contact_count == 2);
+        assert(out.transducers[0].secondaryId == 1);
+        assert(!out.transducers[0].isTransducerActive);
+        assert(out.transducers[0].currentCoordinates.x == 1250);
+        assert(out.transducers[1].secondaryId == 2);
+        assert(!out.transducers[1].isTransducerActive);
+        assert(!e.hasActive());
+        assert(!e.gestureActive);
+        assert(e.mt2Events == 4);
+        // A second lift off with no gesture running writes nothing.
+        assert(!e.buildLiftOff(500, &out));
+    }
+
+    // Five fingers are accepted, the event carries five transducers.
+    {
+        const uint16_t fx[5] { 1000, 2000, 3000, 4000, 5000 };
+        const uint16_t fy[5] { 100, 200, 300, 400, 500 };
+        const uint8_t cid[5] { 3, 4, 5, 6, 7 };
+        assert(e.processGesture(5, fx, fy, cid, 700, &out));
+        assert(out.contact_count == 5);
+        for (uint8_t i = 0; i < 5; ++i)
+            assert(out.transducers[i].isTransducerActive);
+        assert(e.gestureCount == 2);
+    }
+
+    // A single contact is not a gesture.
+    {
+        const uint16_t fx[1] { 1000 };
+        const uint16_t fy[1] { 100 };
+        const uint8_t cid[1] { 3 };
+        assert(!e.processGesture(1, fx, fy, cid, 800, &out));
+        assert(e.gestureCount == 2);
+    }
+
+    // The VoodooInput event ABI is binary verified against VoodooInput 1.1.7.
+    assert(sizeof(VoodooInputEvent) == 576);
+    assert(DRCTouchGesture::kVoodooMessage == 0x3039U);
+
+    printf("PASS touch panel multi finger gesture engine\n");
+    return 0;
+}
+'''
+    cpp = directory/'gesture_test.cpp'
+    cpp.write_text(code, encoding='utf-8')
+    exe = directory/'gesture_test'
+    subprocess.run(['clang++', '-std=c++17', '-O1', '-g',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-I'+str(directory), str(cpp), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
 
 
 if __name__ == '__main__':

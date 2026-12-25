@@ -15,9 +15,13 @@
 //       to six buttons plus wheel and AC pan.
 //    2. Report translation. The panel reports are rewritten in place into an
 //       absolute mouse report, the trackpad reports are forwarded to
-//       VoodooInput 1.1.7 as an Apple Magic Trackpad 2.
-//    3. A VoodooInput nub, so the trackpad is seen as a native trackpad and
-//       the system provides the multi finger gestures.
+//       VoodooInput 1.1.7 as an Apple Magic Trackpad 2. With two or more
+//       fingers on the panel, the frames are forwarded to a second
+//       VoodooInput nub instead, so the panel provides the multi finger
+//       gestures of a trackpad.
+//    3. Two VoodooInput nubs, one for the trackpad and one for the multi
+//       finger gestures of the panel, so the system provides the multi finger
+//       gestures.
 //
 //  The four IOHIDFamily symbols are routed here and nowhere else. Lilu cannot
 //  route the same symbol from two modules, the second route would chain the

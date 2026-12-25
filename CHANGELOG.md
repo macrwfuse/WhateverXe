@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.13
+
+Use with WhateverXe Graphics 0.4.5.
+
+This release is for the Huawei MateBook E 2022.
+
+### Changed
+
+- The touch panel now provides the multi finger gestures of a native trackpad: with two or more fingers on the panel the system offers the same gestures as for the precision touchpad, and the pointer does not move while the gesture runs. The single finger behaviour is unchanged, and the scroll of two fingers through the mouse wheel of 0.8.12 is still available with `-wex-drc-panel-no-mt2`.
+
 ## 0.8.12
 
 Use with WhateverXe Graphics 0.4.5.

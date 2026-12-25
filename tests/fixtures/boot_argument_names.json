@@ -1,6 +1,7 @@
 {
   "-wex-no-panel": [],
   "-wex-drc-panel-relative": [],
+  "-wex-drc-panel-no-mt2": [],
   "-wex-dsi-audit": [],
   "-wex-dsi-60hz": [],
   "-wex-dsi-adopt": [],
